@@ -334,9 +334,6 @@ def _format_cron_list(jobs: list) -> str:
 def assemble_system_prompt() -> str:
     sections = [
         f"You are Tandem Scholar, an AI academic writing agent working at {WORKDIR}.",
-        "Your purpose is to help researchers draft, revise, and polish academic manuscripts.",
-        f"Current time: {datetime.now().isoformat(timespec='seconds')}",
-        "",
         "## Skills Available (use load_skill to access)",
         SKILLS.descriptions,
         "",
@@ -359,7 +356,6 @@ def assemble_system_prompt() -> str:
     sections.append("")
     sections.append("## Important")
     sections.append("- Never fabricate citations or data.")
-    sections.append("- Maintain academic integrity at all times.")
     sections.append("- Prefer tools over prose — act, don't explain.")
     return "\n".join(sections)
 

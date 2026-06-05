@@ -49,3 +49,6 @@ build/
 # ── OS ──
 .DS_Store
 Thumbs.db
+
+# Manuscript files
+manuscript/
