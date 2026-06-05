@@ -1,0 +1,611 @@
+\documentclass[lettersize,journal]{IEEEtran}
+\usepackage{amsmath,amsfonts}
+%\usepackage{algorithmic}
+\usepackage[ruled,linesnumbered]{algorithm2e}
+\usepackage{array}
+%\usepackage[caption=false,font=normalsize,labelfont=sf,textfont=sf]{subfig}
+\usepackage{textcomp}
+\usepackage{stfloats}
+\usepackage{url}
+% \usepackage{hyperref}
+\usepackage{verbatim}
+\usepackage{graphicx}
+\usepackage{cite}
+% \usepackage{algpseudocode}
+\usepackage[T1]{fontenc}% 算法关键词加粗
+\usepackage{subcaption}% 图片摆放
+\usepackage{caption}    % 控制标题格式
+\usepackage{booktabs} % 表格宏包
+\usepackage{soul} % 用于高亮文本
+% figure标题左对齐
+\captionsetup[figure]{
+  justification=raggedright,
+  singlelinecheck=false,
+  font=small
+}
+% subfigure标题居中
+\captionsetup[subfigure]{
+  justification=centering,
+  singlelinecheck=true   % 这是默认值，可以不写，但为了清晰可以写上
+}
+\usepackage{booktabs}
+\usepackage{amssymb}
+\usepackage{bbm}
+\usepackage{colortbl} % 用于改变表格线条颜色
+\usepackage{xcolor} 
+\usepackage{multirow}
+\usepackage{pifont} %圈内数字
+\usepackage{makecell}
+\usepackage{float} % 用于强制图片位置
+
+\hyphenation{op-tical net-works semi-conduc-tor IEEE-Xplore}
+% updated with editorial comments 8/9/2021
+
+\usepackage[colorlinks,
+            linkcolor=blue,
+            urlcolor   = black,
+            anchorcolor=blue,
+            citecolor=blue
+            ]{hyperref}
+
+
+%\usepackage[backend=biber]{biblatex}
+%\addbibresource{reference.bib}
+
+% 讲引用的括号变为蓝色
+\makeatletter
+\renewcommand{\@cite}[2]{%
+    \textcolor{blue}{[{#1\if@tempswa , #2\fi}]}%
+}
+\makeatother
+
+\begin{document}
+
+\title{HiBRA: Hierarchical Reinforcement Learning for Two-Timescale Edge LLM Serving Optimization}
+
+\author{Zixuan He, Zhenguo Ma, Yanjing Sun, Bowen Wang, Ming Li
+        % <-this % stops a space
+\thanks{This work was supported in part by the National Natural Science Foundation of China under Grant No.~XXXX.}% <-this % stops a space
+\thanks{Corresponding author: Yanjing Sun.}}
+
+% The paper headers
+\markboth{IEEE Transactions on Wireless Communications}%
+{He \MakeLowercase{\textit{et al.}}: HiBRA: Hierarchical Reinforcement Learning for Edge LLM Serving}
+
+\IEEEpubid{0000--0000/00\$00.00~\copyright~2025 IEEE}
+% Remember, if you use this you must call \IEEEpubidadjcol in the second
+% column for its text to clear the IEEEpubid mark.
+
+\maketitle
+
+\begin{abstract}
+Deploying large language models (LLMs) at the wireless edge holds great promise for delivering low-latency inference services. This paradigm necessitates a tight coordination between wireless transmission and edge execution, where efficiently batching incoming requests becomes crucial for maximizing throughput. However, static batching and resource allocation strategies fall short when facing stochastic request arrivals, dynamic wireless conditions, and fluctuating computational load between the prefill and decode phases, leading to suboptimal system throughput and latency. To address these challenges, we formulate the request batching and resource allocation problem as a two-timescale Markov Decision Process and propose HiBRA, a hierarchical reinforcement learning framework designed to orchestrate requests and resources across two timescales. Specifically, a low-level Pointer-Network-inspired autoregressive scheduler operates at a fine timescale to jointly optimize bandwidth allocation and request batching, effectively capturing their coupling while handling variable action spaces. Meanwhile, a high-level diffusion-based policy adapts computation resource allocation to system computing requirements at a coarse timescale. We conduct extensive evaluations on real-world network traces, LLM serving request datasets, and empirically measured data. The experimental results demonstrate that HiBRA outperforms state-of-the-art baselines, achieving up to 1.75$\times$ higher goodput.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Edge LLM serving, two-timescale scheduling, batching, resource allocation, hierarchical reinforcement learning
+\end{IEEEkeywords}
+
+\section{Introduction}
+\IEEEPARstart{A}{s} a milestone in artificial intelligence, large language models (LLMs) have demonstrated remarkable capacities in various domains, including communication network management \cite{zhou2024large,boateng2025survey}, code generation \cite{jin2024llms}, and data analytics \cite{zhou2025survey}. The superior performance of LLMs stems from their ability to capture intricate patterns in vast datasets through training enormous numbers of parameters, which leads to intensive computational demands during inference. Although cloud-based LLM deployment provides powerful computation resources, it suffers from high network transmission latency and privacy concerns, which motivates deploying LLMs at the edge. Nevertheless, compared to cloud centers, edge servers (ESs) have limited communication and computation resources, making it challenging to provide a high-quality LLM inference service in dynamic edge environments, which are characterized by time-varying wireless channel conditions and stochastic workload patterns. Given that static resource management strategies are ineffective in adapting to dynamic edge environments, it is crucial to design adaptive request and resource orchestration strategies to optimize edge LLM inference performance under these challenges.
+
+To achieve efficient LLM serving in wireless edge environments, we are confronted with three main challenges. (i) \textit{Heterogeneous wireless-induced straggler effects in dynamic batching.} To maximize the parallel processing capabilities of hardware accelerators (e.g., GPUs), batching requests with similar input lengths is crucial to reduce padding costs (i.e., extra computation and memory consumption caused by padding shorter requests to the maximum length in the batch). However, the interplay between diverse input lengths and heterogeneous wireless conditions introduces severe straggler effects during batch formation. Specifically, under heterogeneous channel states, requests experience widely varying transmission latencies, causing faster requests to wait idly for slower ones before a batch can be assembled. This straggler phenomenon inflates waiting latency and significantly degrades batching efficiency and system throughput.  
+(ii) \textit{Interdependent optimization of request batching and bandwidth allocation.} Service-level objective (SLO)-aware scheduling policies may prioritize longer-input requests to minimize their waiting time. However, this priority requirement intensifies interdependence: batching decisions must account for both heterogeneity of request length and wireless condition, while wireless resource allocation must adaptively align with batch formation efficiency and SLO attainment. Consequently, optimizing batching or resource allocation in isolation will lead to suboptimal system performance (e.g., aggressive batching may violate latency SLOs, while static bandwidth allocation exacerbates batch formation delays). 
+Therefore, a joint optimization approach for batching and wireless resource allocation is essential to harmonize throughput gains with latency guarantees, thereby maximizing system goodput (the number of requests served per second that meet latency SLOs).
+(iii) \textit{Dynamic prefill-decode load imbalance.} LLM inference at the edge comprises two computationally distinct phases: the prefill phase (computing KV Cache for input tokens) and the decode phase (autoregressively generating output tokens). The computational load of each phase is primarily governed by the input and output token lengths of the requests being serviced. Critically, as the cumulative distribution of input and output lengths of requests evolves over time, the relative intensity of the computational load of prefill and decode phases dynamically shifts accordingly. A static computation resource allocation strategy inevitably creates a severe imbalance in which resources are underutilized in the lighter phase while the heavier phase becomes a bottleneck. This mismatch directly degrades hardware utilization and inference throughput. Consequently, adaptive resource reallocation is indispensable for improving throughput under evolving request characteristics.
+
+To address the above challenges, we propose HiBRA, a two-timescale edge LLM inference optimization framework. 
+The joint batching and bandwidth allocation strategy is optimized at a fine timescale to adapt to the stochastic request arrivals, dynamic wireless conditions, and various input lengths of requests.
+At the coarse timescale, the computation resource allocation is adjusted to accommodate the fluctuating computational load between prefill and decode phases.
+We first formulate the batching and multidimensional resource allocation problem as a goodput maximization problem.
+Then, we propose a hierarchical reinforcement learning approach to address it.
+At the low level, we develop a Pointer-Network (PtrNet)-inspired autoregressive policy for joint request batching and bandwidth allocation.
+At the high level, we design a diffusion-based policy network to learn the complex relationship between system state and optimal resource allocation ratio.
+In summary, our main contributions include:
+
+\begin{itemize}
+  \item We design a two-timescale optimization framework for edge LLM serving, which incorporates request batching and resource allocation to optimize system performance under dynamic edge environments. We formulate the problem as a system goodput maximization problem, which is NP-hard.
+  \item We propose HiBRA, a hierarchical reinforcement learning framework. A PtrNet-inspired scheduler is designed to make request batching and bandwidth allocation decisions at a fine timescale, which can effectively handle the variable action space and capture the coupling between batching and bandwidth allocation.
+  Meanwhile, at the coarse timescale, we develop a diffusion-based policy to adjust the computation resource allocation ratio conditional on the global system status.
+  \item We conduct extensive experiments on real-world wireless network traces and LLM serving datasets, and the results demonstrate the advantage of HiBRA against baseline methods. Compared to state-of-the-art methods, HiBRA achieves up to 1.75$\times$ higher goodput.
+\end{itemize} 
+
+\section{Background and Related Work}
+\subsection{LLM Architecture}
+Currently, decode-only Transformers are the dominant LLM architecture, such as GPT \cite{openai2024gpt4technicalreport}, LLaMa \cite{grattafiori2024llama3herdmodels}, and Qwen \cite{yang2025qwen3technicalreport} series, whose inference process can be divided into the prefill phase and the decode phase. In the prefill phase, the key and value matrix (named KV Cache) of input tokens is calculated, and the first output token is generated. Request batching is commonly used to accelerate the prefill speed. When the requests in the batch have various input lengths, the shorter inputs will be padded to the maximum input length to ensure parallel processing. While the throughput is improved, more computational and memory resources are consumed. In the decode phase, the model generates output tokens autoregressively based on the previously generated tokens and the KV Cache until the maximum output length is reached or meets the end-of-sequence (EOS) token.
+
+Some foundational works have made remarkable contributions to improve the efficiency of LLM inference. Orca \cite{Orca} introduces a continual batching technique that allows finished requests to leave and new requests to join the batch at the iteration level. Kwon et al. \cite{vLLM} propose Paged Attention, which efficiently manages the KV Cache generated in the LLM inference process and efficiently shares the cache within and between requests to reduce memory usage. Considering the interference effect between the prefill and decode phases, DistServe \cite{DistServe} employs a disaggregated deployment architecture to optimize the goodput of LLM serving. Nexus \cite{Nexus} designs a novel resource management framework that dynamically allocates a single GPU's resources to the prefill and decode phases to improve system performance. Leveraging instances and latency characteristics of prefill and decode, Arrow \cite{Arrow} designs an adaptive scheduler to achieve efficient adaptive request and instance scheduling. BucketServe \cite{BucketServe} leverages a bucket-based batching strategy that groups requests into length-homogeneous buckets, thereby reducing the padding cost. Although these works improve the LLM inference efficiency from different perspectives, deploying LLMs at the edge introduces new challenges due to the constrained and dynamic nature of edge environments, which necessitates joint optimization of communication and computation resources.
+
+
+\subsection{Edge LLM Serving Optimization}
+Dynamic wireless networks have a significant impact on the transmission latency from end devices (EDs) to edge server (ES), which inspires many works to jointly optimize wireless transmission and the computation process. Ma et al. \cite{ma2025multi} propose a two-stage framework to optimize LLM inference in multi-tiered web service architectures. For edge collaborative LLM inference scenarios, Zhang et al. \cite{zhang2024beyond} study the request batching and joint allocation of communication and computation resource problem to optimize the request latency and accuracy. Ren et al. \cite{ren2024industrial} propose a deep reinforcement learning (DRL) approach to optimize offloading and wireless resource allocation strategies in wireless edge LLM inference scenarios. To maximize the edge LLM inference latency and accuracy in the case of constrained wireless communication resources, the authors of \cite{he2024large} propose an active inference-based method to optimize offloading decisions. Xu et al. \cite{xu2025joint} jointly optimize the model caching and LLM inference offloading strategies to improve the LLM inference performance in wireless edge networks. While these works address valuable issues in wireless edge LLM inference, they do not deeply consider the PD disaggregated architecture and the imbalanced computational load between prefill and decode phases in dynamic edge environments. 
+
+\section{PROBLEM STATEMENT}
+
+\subsection{System Model}
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{system_model.pdf}
+  \caption{System model of wireless edge LLM inference.}
+  \label{system_model}
+\end{figure}
+
+
+As shown in Figure \ref{system_model}, we consider an edge LLM inference system consisting of multiple EDs $\mathcal{V}=\{1,2,\cdots,V\}$ and an ES that hosts an LLM inference service for EDs. The ES is co-deployed with the base station (BS) and connected to it via a fiber link. Consequently, the transmission delay between them is negligible. The system slot is divided into equal discrete time slots $\mathcal{T}=\{1,2,\cdots ,t,\cdots ,T\}$ with slot length $\tau$. EDs generate LLM inference requests stochastically at the beginning of each time slot. 
+
+\textbf{Task model}. At the beginning of slot $t$, EDs generate a set of requests $\mathcal{Q}^t$. The number of requests is represented as $\left| \mathcal{Q}^t \right|$. Variable $x^t_v$ is employed to indicate whether ED $v$ generates a request at slot $t$: if ED $v$ generates a request at slot $t$, then $x^t_v=1$; otherwise, $x^t_v=0$. Each request $q^t_v\in \mathcal{Q}^t$ is characterized by a tuple $q_{v}^{t}=\left\{ l_{v}^{t},o_{v}^{t} \right\}$, where $l_{v}^{t}$ and $o_{v}^{t}$ denote the input and output token lengths of request $q^t_v$, respectively. Since the output length can be predicted accurately based on the input length, we assume that the output length $o_{v}^{t}$ is known in advance \cite{zhang2024beyond}.
+
+\textbf{Communication model}. The total spectrum bandwidth of BS is represented by $B$. Some technologies like CSI-RS can be used to estimate channel gains and uplink transmission power, which assist in allocating bandwidth \cite{zhang2024beyond}. The spectrum efficiency of ED $v$ at slot $t$ is denoted as $w^t_v$. Let $\alpha^r_v$ represent the bandwidth allocation ratio of request $q^t_v$, then the transmission latency of request $q^t_v$ can be expressed as:
+  \begin{equation}
+    T_{v}^{t,trans}=\frac{l_{v}^{t}\kappa}{\alpha _{v}^{t}Bw_{v}^{t}},
+  \end{equation}
+where $\kappa$ is a constant that converts the number of tokens to the data size (in bits).
+
+
+\textbf{Batching model}. We represent the batch set at slot $t$ as $\mathcal{N}^{t}=\left\{ \mathcal{N}^{t}_1,\mathcal{N}^{t}_2,\cdots ,\mathcal{N}^{t}_{{L}^{t}} \right\}$, where $L^t$ is the number of batches at slot $t$. Let $j^t_{n,v}$ denote whether request $q^t_v$ is assigned to batch $n$ at slot $t$: if request $q^t_v$ is assigned to batch $k$, then $j^t_{n,v}=1$; otherwise, $j^t_{n,v}=0$. When all requests within a batch arrive, if the ES has enough available memory, the requests within a batch will be prefilled by the LLM in parallel. Notably, the first-come, first-served (FCFS) principle is adopted to determine the processing order of batches.
+
+\textbf{Computation model}. Let $C$ (measured in FLOPS) represent the total computation capability of the ES. Since the computational load of the prefill and decode phases are imbalanced and time-varying, we denote $\beta^t$ as the computation resource allocation ratio for the prefill phase at slot $t$. Therefore, the computation resources allocated to prefill and decode phases at slot $t$ are $C\beta^t$ and $C(1-\beta^t)$, respectively. We introduce the computation process of decode-only LLMs, i.e., prefill and decode phases, as follows.
+% \textcolor{blue}{The inference process of decode-only LLMs is illstrated in Figure x, which can be divided into two phases: prefill phase and decode phase.} 
+  
+  \textit{Prefill phase}. The KV Cache is computed from hidden states of the input tokens. Assuming that the model has $M$ Transformer layers, the Transformer's hidden layer dimension is $d_1$, and each Transformer layer contains $I$ attention heads. The linear layer parameters of $i$-th attention head of layer $m$ are denoted as $\mathbf{w}_{Q}^{m,i}\in {{\mathbb{R}}^{{{d}_{1}}\times {{d}_{Q}}}},\mathbf{w}_{K}^{m,i}\in {{\mathbb{R}}^{{{d}_{1}}\times {{d}_{K}}}},\mathbf{w}_{V}^{m,i}\in {{\mathbb{R}}^{{{d}_{1}}\times {{d}_{V}}}}$. We assume $d_Q = d_K =d_V =d_2$ for simplicity. The linear layers are denoted as $f_Q$, $f_K$, and $f_V$. For request $q^t_v$ in batch $k$, its $\mathbf{Q}$, $\mathbf{K}$, and $\mathbf{V}$ matrices of layer $m$ and attention head $i$ can be calculated as $\mathbf{Q}={{f}_{Q}}\mathbf{w}_{Q}^{m}$, $\mathbf{K}={{f}_{K}}\mathbf{w}_{K}^{m}$, and $\mathbf{V}={{f}_{V}}\mathbf{w}_{V}^{m}$, respectively. Since the input token will be padded to the maximum token length within the batch, the computational load of the prefill phase for batch $\mathcal{N}$ at slot $t$ can be expressed as:
+  \begin{equation}
+    D_{pre}^{\mathcal{N}} = 2|\mathcal{N}| ({{d}_{1}}{{d}_{2}}l_{\mathcal{N}}^{max}+2I{{d}_{2}}{{\left( l_{\mathcal{N}}^{max} \right)}^{2}}+I{{d}_{1}}{{d}_{2}}l_{\mathcal{N}}^{max}),
+  \end{equation}
+  where $l_{\mathcal{N}}^{max}=\max \{l_{v}^{t}|q_{v}^{t}\in \mathcal{N}\}$ is the maximum input length of requests in batch $\mathcal{N}$ and $|\mathcal{N}|$ is the batch size. Since the batching efficiency has a remarkable impact on prefill time, the prefill time of batch $\mathcal{N}$ can be expressed as:
+  \begin{equation}
+    T_{v}^{t,pre}=\min \{\chi|\int_{{{T}^{start}}}^{{{T}^{start}}+\chi}{C\beta (t) h(\mathcal{N})dt>D_{pre}^{\mathcal{N}}}\},
+  \end{equation}
+where $T^{start}$ is the start time of processing batch $\mathcal{N}$ and $h(\mathcal{N})$ is the batching efficiency function that reflects the impact of batching strategy on computation efficiency.
+Then, the Time-to-First-Token (TTFT) can be given by:
+\begin{equation}
+  T^{t,\textrm{first}}_{v}=T_{v}^{t,trans}+T_{v}^{t,wait}+T_{v}^{t,pre},
+\end{equation}
+where $T_{v}^{t,wait}$ is the waiting latency of request $q_v^t$ before entering the prefill phase, which is determined by the memory availability and the batching strategy.
+
+  \textit{Decode phase}. The output tokens are generated autoregressively based on previously generated tokens and the KV cache. The self-attention mechanism in each Transformer layers can be expressed as:
+  \begin{equation}
+    Attention(Q,K,V)=\text{softmax}\left( \frac{Q{{K}^{T}}}{\sqrt{{{d}_{1}}}} \right)V.
+  \end{equation}
+  The multi-head attention operation is given by:
+  \begin{equation}
+    MultiHead(Q,K,V)={\rm concate}\left( hea{{d}_{1}},hea{{d}_{2}},\cdots ,hea{{d}_{I}} \right)\mathbf{w}_{O}^{m},
+  \end{equation}
+  where $head_i = Attention(Q\mathbf{w}_{Q}^{m,i},K\mathbf{w}_{K}^{m,i},{{V}_{i}}\mathbf{w}_{V}^{m,i})$ and $\mathbf{w}_{O}^{m}\in {{\mathbb{R}}^{I{{d}_{2}}\times {{d}_{1}}}}$ is the parameters of linear layer used to fusion the outputs of all attention heads. Hence, the computational load incurred by each Transformer layer when generating $x$-th ($x>1$) output token can be calculated as:
+  \begin{equation}
+    D_{x}^{dec}=\underbrace{6 {{d}_{1}} {{d}_{2}}}_{Q,K,V} + \underbrace{4I L_x d_2 + 2I d_1 d_2}_{Attention} + \underbrace{4 d_1 d_3}_{FFN},
+  \end{equation}
+  where $d_3$ is the hidden dimension of the feed-forward network (FFN) and context length $L_x = l_{v}^{t}+x-1$. During the decode phase, $x$ increases from 1 to $o_v^t$. Since $\sum\nolimits_{x=a}^{b}{x=}\frac{(a+b)(b-a+1)}{2}$, the decode load of request $q_v^t$ can be expressed as:
+  \begin{equation}
+    \begin{split}
+    D_v^{t,dec} &= M \sum_{x=1}^{o_v^t} \Big[ 2 d_1 d_2 (3 + I) + 4 d_1 d_3 + 4 I d_2 (l_v^t + x - 1) \Big]  \\
+    &= M \Big[ 2 I d_2 \, (o_v^t)^2 + (2 I d_2 + C_0) o_v^t \Big],
+\end{split}
+  \end{equation}
+  where $C_0 = 2 d_1 d_2 (3 + I) + 4 d_1 d_3 + 4 I d_2 (l_v^t - 1)$ is a constant.
+  Hence, the decode latency of request $q_v^t$ can be calculated as:
+  \begin{equation}
+    T_{v}^{t,dec}=\min \left\{ T|\int_{{{T}^{start}}}^{{{T}^{start}}+T}{C\left( 1-\beta (t) g(t) \right)dt>D_{v}^{t,dec}} \right\},
+  \end{equation}
+  where $g(t)$ is the function that reflects the concurrent processing efficiency of multiple requests in the decode phase, which is related to the concurrent number.
+  Hence, the Time-per-output-token (TPOT) of request $q_v^t$ can be expressed as:
+  \begin{equation}
+    T_{v}^{t,\textrm{out}} = \frac{T_{v}^{t,dec}}{o_v^t}.
+  \end{equation}
+  Moreover, we assume continual batching technology \cite{Orca} is employed such that requests can enter the decode phase immediately when the prefill phase is completed. When the decode phase is completed, the outputs will be returned to the EDs. Since the BS typically has sufficient transmit power, we ignore the downlink transmission latency \cite{xu2025joint}. 
+  
+
+\subsection{Problem Formulation}
+
+To balance throughput and SLO attainment, we aim to maximize system goodput, i.e., requests per second that meet both the TTFT and TPOT SLOs. To this end, the joint batching and multidimensional resource allocation problem can be formulated as follows: 
+\begin{subequations}
+  \begin{align}
+  \mathcal{P}1:  & \underset{\mathbf{\alpha },\mathbf{j},\mathbf{\beta },{{L}^{t}}} {\mathop{\max }}\,\frac{1}{T} \sum_{t\in\mathcal{T},v\in\mathcal{V}} x^t_v \delta{\Bigg(T_{v}^{t,\mathrm{first}} \le T_{\mathrm{first}}\;\land\;T_{v}^{t,\textrm{out}} \le T_{\mathrm{out}}
+\Bigg)} \\ 
+  \text{s.t.}  & \sum\nolimits_{v=1}^{V}{x_{v}^{t}\alpha _{v}^{t}}=1,\forall t\in \mathcal{T}, \label{c1}\\ 
+ & {{L}^{t}}\le \left| \mathcal{Q}^t \right|, \forall t\in \mathcal{T},  \label{c2}\\ 
+ & \sum\nolimits_{n\in {{\mathcal{N}}^{t}}}{j^t_{n,v}=1}, \forall q_{v}^{t}\in {{\mathcal{Q}}^{t}}, \forall t\in \mathcal{T}, \forall v \in \mathcal{V}, \label{c3}\\
+ & {{\beta }^{t}}\in (0,1),\forall t\in \mathcal{T}, \label{c4}
+\end{align}
+\end{subequations}
+where $T_{\mathrm{first}}$ and $T_{\mathrm{out}}$ are the expected TTFT and TPOT, respectively. $\delta(\ast  )$ is an indicator function that returns 1 if condition $\ast $ is satisfied, and 0 otherwise. 
+Constraint (\ref{c1}) ensures that the allocated bandwidth does not exceed the maximum available bandwidth. Constraint (\ref{c2}) indicates that the number of batches cannot exceed the number of requests. Constraint (\ref{c3}) ensures that each request can only be assigned to one batch. Constraint (\ref{c4}) defines the range of computation resource allocation ratio for the prefill phase.
+Problem $\mathcal{P}1$ is a mixed-integer nonlinear programming (MINLP) problem, which is NP-hard. Since the batch number $L^t$ changes over time, the action space of the batching decision $\mathbf{j}$ is also variable. Hence, problem $\mathcal{P}1$ can be regarded as a variable-size bin packing problem with coupling constraints.
+
+\section{METHODOLOGY}
+
+In this section, we first introduce the hierarchical MDP formulation of the joint batching and resource allocation problem. Then, we explain the components of HiBRA, including a high-level diffusion-based computation resource allocator and a low-level PrtNet-inspired joint batching and bandwidth allocation scheduler.
+
+
+\begin{figure*}[t]
+    \centering
+    \begin{subfigure}[b]{0.59\textwidth} % [b]=底部对齐，可选[t][c]
+        \includegraphics[width=\textwidth]{algorithmv2.pdf}
+        \caption{An overview of the HiBRA framework.}
+        \label{algorithm}
+    \end{subfigure}
+    \hfill % 自动填充中间间距
+    \begin{subfigure}[b]{0.39\textwidth}
+      \centering
+        % 上半部分小图
+        \begin{minipage}[t]{\textwidth}
+            \centering
+            \includegraphics[width=0.95\textwidth]{Noise_prediction_network.png}
+            \caption{The structure of the noise prediction network.}  % 请替换为实际描述
+            \label{noise_prediction_network}
+        \end{minipage}
+        
+        % 下半部分小图（新增的c.png）
+        \begin{minipage}[b]{\textwidth}
+            \centering
+            \includegraphics[width=0.95\textwidth]{autogressive.png}
+            \caption{PtrNet-inspired autoregressive batching mechanism.}  % 请替换为实际描述
+            \label{autoregressive}
+        \end{minipage}
+    \end{subfigure}
+    \caption{(a) Overview of HiBRA, comprising a high-level diffusion-based resource allocator and a low-level PtrNet-inspired joint batching and bandwidth scheduler. (b) Architecture of the noise prediction network in the diffusion policy. (c) PtrNet-inspired autoregressive batching, modeling batch formation as a sequential decision process.}
+    \label{fig:combined}
+\end{figure*}
+
+\subsection{Hierarchical Markov Decision Process}
+
+Requests may not be processed immediately upon arrival when ES has no ideal resource, leading to an accumulation of requests in the waiting queue. Therefore, the request batching and multidimensional resource allocation (RBMRA) problem is a sequential decision-making problem, and we treat it as Hierarchical MDPs, which are operated under different timescales. Specifically, the Hierarchical MDPs can be formulated as ($MDP_h, MDP_l$):
+\begin{equation}
+  \begin{aligned}
+    MDP_h & = < S_h,A_h,R_h,,P_h,\gamma_h >,\\
+    MDP_l & = < S_l,A_l,R_l,P_l,\gamma_l >.
+  \end{aligned}
+\end{equation}
+
+  \noindent\textbf{High-level state}. We define the slots of the coarse timescale as ${{\mathcal{T}}_{k}}:=\{t\in \mathbb{N}|(k-1)n+1\le t\le kn\}$, where $n$ is the number of fine timescale slots in a coarse timescale slot, and $k\in \{1,2,\cdots , T/n \}$. At the beginning of each coarse timescale $t_k$, the high-level agent observes the system state $s_h(t_k)=\{Q^{pre}_{t_k},Q^{dec}_{t_k},\beta_{t_k-1},\Gamma \}$, where $Q^{pre}_{t_k}$ and $Q^{dec}_{t_k}$ represent the prefill and decode load at the beginning of $t_k$, respectively; $\beta_{t_k-1}$ is the computation resource allocation ratio for prefill phase at last coarse timescale.
+
+  \noindent\textbf{High-level action}. The action of the high-level agent is the computation resource allocation ratio $a_h(t_k)= \beta_{t_k}$ for the prefill phase at coarse timescale $t_k$, thus the computation resource allocation ratio for the decode phase is $1-\beta_{t_k}$. 
+
+  \noindent\textbf{High-level reward}. We set the high-level reward as the system goodput, which is defined as the number of served requests that meeting both the TTFT and TPOT constrains during coarse slot $t_k$, aligning with the optimization objective of problem $\mathcal{P}1$.
+
+  \noindent\textbf{Low-level state}. At each slot $t$, the low-level agent observes the system state $s_l(t)=\{{{X}^{t}},{{W}^{t}},\mathcal{Q}^t,{{\beta}_{t}}\}$, where ${{X}^{t}}$ is the request generation indicators at slot $t$, ${{W}^{t}}$ represents the spectrum efficiencies at slot $t$; $\mathcal{Q}^t$ is the characteristic of requests generated at slot $t$, including their input lengths and output lengths; ${{\beta}_{t}}$ is the computation resource allocation ratio for prefill phase at slot $t$.
+
+  \noindent\textbf{Low-level action}. The low-level agent needs to determine the joint batching and bandwidth allocation action $a_l(t) = \{\mathbf{j}^t,\mathbf{\alpha}^t\}$, where $\mathbf{j}^t=\{j^t_{n,v},\forall n\in \mathcal{N}^t,\forall v, \forall t\}$ and $\mathbf{\alpha}^t=\{\alpha^t_v,\forall v, \forall t\}$. 
+
+  \noindent\textbf{Low-level reward}. We define the fine timescale reward at slot $t$ as the negative sum of transmission latencies of requests and a batch efficiency term. It can be defined as $r_l(t)=- \sum\nolimits_{v=1}^{V}{x^t_v T_{v}^{t,trans} + \frac{\left| \mathcal{Q}^t \right| }{L^t}}$.
+  
+
+As shown in Figure \ref{algorithm}, the high-level agent operates at a coarser timescale to adjust computation resource allocation and the low-level agent operates at a finer timescale to make joint batching and bandwidth allocation decisions for incoming requests. This hierarchical structure allows for more efficient decision-making.
+
+
+\subsection{Diffusion-based Computation Resource Allocator}
+\textbf{Diffusion model as policy network}. The strong representation capability of the diffusion model makes it widely used in modeling complex policy distributions \cite{yang2023policy,ding2024diffusion}. To model the complex mapping from system states to resource ratios, we adopt a diffusion-based policy network for resource allocation. One of the widely used diffusion models, denoising diffusion probabilistic model (DDPM) \cite{DDPM,luo2022understanding}, which consists of two processes. The architecture of the diffusion-based policy network is illustrated in Figure \ref{algorithm} and the structure of the noise prediction network is shown in Figure \ref{noise_prediction_network}.
+
+\textit{Forward process}. Given an initial data distribution $p_0$ and diffusion steps $M$, the forward diffusion process gradually adds Gaussian noise to the data sample $z_0\sim p_0$ over $M$ steps, resulting in a noise distribution $z_M\sim p_M$. Assuming the forward diffusion process is a Markov chain with Gaussian transition kernels and fixed variance schedule $\beta_1,\beta_2,\cdots ,\beta_K$, the joint distribution of the forward diffusion process can be expressed as:
+\begin{equation}
+  q({{\text{z}}_{1:M}}|{{\text{z}}_{0}})=\prod\limits_{m=1}^{M}{q}({{\text{z}}_{m}}|{{\text{z}}_{m-1}}),
+\end{equation}
+where ${{q}_{m|m-1}}({{\mathbf{z}}_{m}}|{{\mathbf{z}}_{m-1}}):=\mathcal{N}({{\mathbf{z}}_{m}};\sqrt{1-{{\beta }_{m}}}{{\mathbf{z}}_{m-1}},{{\beta }_{m}}\mathbf{I})$. Let $\alpha_m := 1 - \beta_m$ and $\bar{\alpha}_m := \prod\nolimits_{i=1}^{m}{\alpha_i}$, the noised sample at step $m$ can be given by:
+\begin{equation}
+  {{\mathbf{z}}_{m}}=\sqrt{\bar{\alpha }_{m}}{{\mathbf{z}}_{0}}+\sqrt{1-\bar{\alpha }_{m}}{{\mathbf{\epsilon }}},\quad {{\mathbf{\epsilon }}}\sim \mathcal{N}(\mathbf{0},\mathbf{I}).
+\end{equation}
+Therefore, ${\mathbf{z}}_{m}$ follows the Gaussian distribution $\mathcal{N}({{\text{z}}_{m}};\sqrt{{{{\bar{\alpha }}}_{m}}}{{\text{z}}_{0}},(1-{{\bar{\alpha }}_{m}})\mathbf{I})$.
+
+\textit{Reverse process for action generation}. The reverse denoising process aims to recover the original data distribution from a Gaussian noise by learning a parameterized Markovian transition kernel:
+\begin{equation}
+  {{p}_{\theta }}({{\text{z}}_{0:M}})=p({{\text{z}}_{M}})\prod\limits_{m=1}^{M}{{{p}_{\theta }}({{\text{z}}_{m-1}}|{{\text{z}}_{m}})}, p({{\text{z}}_{M}})=\mathcal{N}({{\text{z}}_{M}},\mathbf{0},\mathbf{I}),
+\end{equation}
+where ${{p}_{\theta }}({{\text{z}}_{M-1}}|{{\text{z}}_{M}})$ is a learnable Gaussian transition kernel. The objective of training the diffusion model is to minimize the difference between the forward diffusion process and the reverse denoising process, which can be achieved by optimizing the evidence lower bound (ELBO):
+\begin{equation}
+  \text{ELBO}(\theta )={{\mathbb{E}}_{q({{\text{z}}_{1:M}}|{{\text{z}}_{0}})}}\left[ \log \frac{{{p}_{\theta }}({{\text{z}}_{0:M}})}{q({{\text{z}}_{1:M}}|{{\text{z}}_{0}})} \right].
+\end{equation}
+
+At each coarse slot $t_k$., the agent observes the system state $s_h(t_k)$ and makes decision $\beta_{t_k}$. Hence, the diffusion-based policy network needs to learn the conditional distribution ${{p}_{\theta }}({{\text{z}}_{0}}|s_h(t_k))$ to generate the action $\beta_{t_k}$.
+Set the reverse transfer kernel structure to Gaussian distribution and variance as ${{\Sigma }_{\theta }}({{\text{z}}_{m}},m)={{\beta }_{m}}\mathbf{I}$. At each diffusion step, the noise prediction network ${\epsilon }_{\theta }$ predicts the added noise conditional on the system state $s_h(t_k)$, diffusion step $m$, and previous noise sample $z_{t_k,m}$:
+\begin{equation}
+  \mu_{t_k,m}={{\epsilon }_{\theta }}(\sqrt{{{{\bar{\alpha }}}_{k}}}{{\text{z}}_{t_k,m}}+\sqrt{1-{{{\bar{\alpha }}}_{k}}}{{\epsilon }_{0}}, s_h(t_k),m),
+\end{equation}
+where ${{\text{z}}_{t_k,m}}$ is the noise sample at diffusion step $m$ at coarse timescale slot $t_k$. Then, maximizing the ELBO is equivalent to minimizing the following simplified objective:
+\begin{equation}
+  L(\theta )={{\mathbb{E}}_{{{\text{z}}_{0}},{{\epsilon }}}}\left[ {{\left\| {{\epsilon_0 }}-{{\epsilon }_{\theta }}\left( \sqrt{\bar{\alpha }_{m}}{{\text{z}}_{0}}+\sqrt{1-\bar{\alpha }_{m}}{{\epsilon_0 }},s,m \right) \right\|}^{2}} \right].
+\end{equation}
+After learning the noise prediction model ${{\epsilon }_{\theta }}$, the objective ${{\text{z}}_{t_k,0}}$ can be generated by iteratively applying the reverse denoising process starting from an isotropic Gaussian noise:
+\begin{equation}
+  \begin{split}
+  {{{\text{z}}_{t_k,m-1}}}= &\frac{1}{\sqrt{{{\alpha }_{m}}}}\left( {{\text{z}}_{t,m}}-\frac{{{\beta }_{m}}}{\sqrt{1-{{{\bar{\alpha }}}_{m}}}}\mu (t_k,m) \right) \\
+  & +\sqrt{\frac{{{\beta }_{m}}(1-{{{\bar{\alpha }}}_{m-1}})}{1-{{{\bar{\alpha }}}_{m}}}}{{\epsilon }_{m}}.
+  \end{split}
+\end{equation}
+where $m=M,M-1,\ldots ,1$, and ${{\epsilon }_{m}}\sim \mathcal{N}(\mathbf{0},\mathbf{I})$. The finally generated action $\beta_{t_k}$ equals to ${\text{z}}_{t_k,0}$.
+
+\noindent\textbf{Policy Training}. We adopt the action gradient method \cite{yang2023policy} to train the policy network. Let ${{Q}_{\theta }}(s,a)$ represent the action-value function network. By introducing double Q-learning \cite{double} to mitigate overestimation bias, the action-value function can be updated by minimizing the following loss function:
+\begin{equation}
+  {{L}_{Q}}(\theta )={{[r({{s}_{t+1}}|{{s}_{t}},{{a}_{t}})+\gamma_h \underset{i=1,2}{\mathop{\min }}\,{{Q}_{{{{{\theta }'}}_{i}}}}({{s}_{t}},{{a}_{t}})-{{Q}_{{{\theta }_{i}}}}({{s}_{t}},{{a}_{t}})]}^{2}}.
+\end{equation}
+The action gradient method firstly refine the state-action pair using the action-value function gradient, and then update the policy network based on the refined action. Given the system state $s_t$ and the generated action $a_t$ by the diffusion-based policy network, the action can be refined by ascending the action-value function gradient:  
+\begin{equation}
+  {{a}_{t}}\leftarrow {{a}_{t}}+{{\lambda }_{a}}{{\nabla }_{a}}{{\min }_{i=1,2}}\left\{ {{Q}_{{{\theta }_{i}}}}({{s}_{t}},a) \right\}{{|}_{a={{a}_{t}}}}.
+\end{equation}
+Then, the noise prediction network can be updated by minimizing the following loss function:
+\begin{equation}
+  \phi \leftarrow \phi -{{\lambda }_{\phi }}{{\nabla }_{\phi }}||{{\epsilon }_{0}}-{{\epsilon }_{\phi }}\left( \sqrt{{{{\bar{\alpha }}}_{m}}}a+\sqrt{1-{{{\bar{\alpha }}}_{m}}}{{\epsilon }_{0}},s,m \right)||_{2}^{2},
+\end{equation}
+where ${{\lambda }_{a}}$ and ${{\lambda }_{\phi }}$ are the learning rates for action refinement and policy network update, respectively.
+
+\subsection{PtrNet-inspired Autoregressive Policy for Joint Batching and Bandwidth Allocation}
+\noindent\textbf{Policy Design}. We design a PtrNet-inspired policy network to jointly solve the batching and bandwidth allocation problem under variable state and action spaces. The overall architecture is illustrated in Fig. \ref{autoregressive}. The policy adopts a multi-branch structure consisting of a shared global state encoder and two task-specific output branches, corresponding to batching and bandwidth allocation decisions, respectively. This design enables the network to capture common system-level features while allowing specialized representations for heterogeneous action modalities.
+The global state encoder employs a multi-layer perceptron (MLP) to embed the system state $s_l(t)$ into a latent representation. For the batching branch, we adopt an autoregressive pointer-style policy to sequentially assign requests into batches. Specifically, a recurrent hidden state is maintained to summarize the assignment history and the semantic context of the current batch. This hidden state is updated at each decision step via a GRU cell, ensuring that future decisions are conditioned on previously selected requests.
+Given the encoded request representations obtained from the encoder, a pointer-based attention mechanism is applied to compute selection probabilities over unassigned requests as well as a special \textit{batch-termination} action. At the $k$-th decoding step, the attention logits are computed as:
+\begin{equation}
+  z_k = f_{att}(h_k, \{e_i\}^V_{i=1}, e_{term}),
+\end{equation}
+where $h_k$ denotes the decoder hidden state, $\{e_i\}^V_{i=1}$ are the embeddings of the $V$ candidate requests, and $e_{term}$ is a learnable embedding representing the action of terminating the current batch. To prevent already assigned requests from being repeatedly selected, a dynamic masking mechanism is applied to the attention logits. Let $\mathcal{A}_{k-1}$ denote the set of requests assigned before step $k$. The action distribution is given by:
+\begin{equation}
+  P(a|\mathbf{x},\mathcal{A}_{k-1}) = \mathrm{softmax}(z_k + \mathrm{log} m_k),
+\end{equation}
+where $m_k \in \{0,1\}^{V+1}$ is a binary mask indicating the set of valid actions at step $k$. The resulting distribution spans $V+1$ actions: selecting one of the remaining $V$ requests or terminating the current batch. Specifically, $a_k \in {1,\cdots,V}$ assigns request $a_k$ to the current batch, while $a_k = V+1$ indicates that the current batch is completed. Once a batch is terminated, a new batch is initialized if unassigned requests remain. This autoregressive procedure continues until all requests are assigned. The combined autoregressive decoding and dynamic masking mechanism enables the policy to flexibly handle variable numbers of requests and batch compositions.
+
+For the bandwidth allocation branch, a separate MLP head is employed to output the bandwidth allocation ratios for all requests. Since not all EDs may generate requests at each time slot, a masking operation is applied before the softmax layer to ensure that bandwidth is allocated only to active requests. To satisfy the bandwidth constraint, a softmax function is used to guarantee that the allocation ratios sum to one.
+
+
+\noindent\textbf{Policy Training}. The joint bandwidth allocation and batching policy is trained using Proximal Policy Optimization (PPO) \cite{PPO} algorithm, which optimizes the following clipped surrogate objective:
+\begin{equation}
+  {{L}^{CLIP}}(\theta )={{\mathbb{E}}_{t}}\left[ \min \left( {{r}_{t}}(\theta ){{{\hat{A}}}_{t}},\text{Clip}\left( {{r}_{t}}(\theta ),1-\epsilon ,1+\epsilon  \right){{{\hat{A}}}_{t}} \right) \right],
+\end{equation}
+where ${{r}_{t}}(\theta )=\frac{{{\pi }_{\theta }}({{a}_{t}}|{{o}_{t}})}{{{\pi }_{{{\theta }_{old}}}}({{a}_{t}}|{{o}_{t}})}$ is the probability ratio between the new and old policies. $\epsilon $ is a hyperparameter that controls the clipping range. \text{Clip} function limits the probability ratio to be within $[1-\epsilon ,1+\epsilon ]$ to prevent excessively large policy updates.
+Generalized Advantage Estimation (GAE) is employed to estimate the advantage function via exponentially weighted multi-step temporal difference errors, enabling a controllable bias-variance tradeoff through $\lambda_g$. ${{A}_{t}}=\sum\limits_{k=0}^{\infty }{{{(\gamma_l \lambda_g )}^{k}}{{\delta }_{t+k}}}$ is the advantage estimate at slot $t$, where ${{\delta }_{t}}={{r}_l(t)}+\gamma_l V({{s}_{t+1}})-V({{s}_{t}})$. The value function $V(s_t)$ is updated by minimizing the following loss function:
+\begin{equation}
+  {{L}^{V}}(\theta )={{\mathbb{E}}_{t}}\left[ ({{V}_{\theta }}({{s}_{t}})-\hat{R}_{t}^{\text{GAE}})^2 \right],
+\end{equation}
+where $\hat{R}_{t}^{\text{GAE}} = {{A}_{t}}+V({{s}_{t}})$. The overall loss function for training the policy network can be expressed as:
+\begin{equation}
+  L(\theta )=- {L}^{CLIP}(\theta )+c_1 {{L}^{V}}(\theta ),
+\end{equation}
+where $c_1$ represents the coefficient of value loss.
+
+\begin{algorithm}
+  \caption{Training Process of HiBRA}
+  \label{algo1}
+  \KwIn{Environment $\mathcal{E}$, critic $Q_\theta$, target critic $Q_{\theta'}$, noise prediction $\epsilon_\phi$, target noise $\epsilon_{\phi'}$, diffusion steps $K$, noise schedule $\{\beta_i\}_{i=0}^{K-1}$, learning rates $\lambda_a,\lambda_\phi,\lambda_l$.}
+  \KwOut{Trained policies $\pi_h$ (computation allocation), $\pi_l$ (batching \& bandwidth).}
+  
+  Initialize $\theta' \leftarrow \theta$, $\phi' \leftarrow \phi$\;
+  Compute $\alpha_i = 1 - \beta_i$, $\bar{\alpha}_k = \prod_{i=1}^k \alpha_i$, $\sigma_k = \sqrt{\frac{1-\bar{\alpha}_{k-1}}{1-\bar{\alpha}_k}\beta_k}$\;
+  Initialize replay buffers $D_h \leftarrow \varnothing$, $D_l \leftarrow \varnothing$\;
+  
+  \Repeat{policy converges}{
+    Reset $\mathcal{E}$, obtain initial state $s_0$\;
+    \For{each coarse step $k = 0, 1, \dots$}{
+      % --- High-level: diffusion-based computation resource allocation ---
+      Observe $s_h(t_k) = \{Q^{pre}_{t_k}, Q^{dec}_{t_k}, \beta_{t_k-1}, \Gamma\}$\;
+      Sample $z_K \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$\;
+      \For{$m = K$ \KwTo $1$}{
+        $\mu = \epsilon_\phi(z_m, s_h(t_k), m)$\;
+        $z_{m-1} = \frac{1}{\sqrt{\alpha_m}}\!\left(z_m - \frac{\beta_m}{\sqrt{1-\bar{\alpha}_m}}\mu\right) + \sigma_m \epsilon, \; \epsilon \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$\;
+      }
+      $\beta_{t_k} = z_0$\;
+      $\beta_{t_k} \leftarrow \beta_{t_k} + \lambda_a \nabla_a \min_{i=1,2} Q_{\theta_i}(s_h(t_k), a)\big|_{a=\beta_{t_k}}$\; \label{step:refine}
+      
+      % --- Low-level: autoregressive batching and bandwidth allocation ---
+      \For{each fine step $t = 1, \dots, n$ in coarse slot $t_k$}{
+        Observe $s_l(t) = \{X^t, W^t, \mathcal{Q}^t, \beta_{t_k}\}$\;
+        Encode requests: $\{e_i\}_{i=1}^{|\mathcal{Q}^t|} \leftarrow \text{MLP}_{enc}(\mathcal{Q}^t)$\;
+        $\mathcal{A} \leftarrow \varnothing$, $b \leftarrow 1$, $h \leftarrow \mathbf{0}$\;
+        \While{$\mathcal{A} \neq \{1,\dots,|\mathcal{Q}^t|\}$}{
+          $z_k = f_{att}(h, \{e_i\}_{i\notin\mathcal{A}}, e_{term})$\;
+          $p = \mathrm{softmax}(z_k + \log m)$, where $m$ masks $\mathcal{A}$\;
+          Sample $a \sim p$\;
+          \eIf{$a = |\mathcal{Q}^t|+1$ (termination)}{
+            $b \leftarrow b+1$, $h \leftarrow \mathbf{0}$\;
+          }{
+            $\mathcal{N}^t_b \leftarrow \mathcal{N}^t_b \cup \{a\}$, $\mathcal{A} \leftarrow \mathcal{A} \cup \{a\}$\;
+            $h \leftarrow \text{GRU}(h, e_a)$\;
+          }
+        }
+        $\alpha^t = \mathrm{softmax}(\text{MLP}_{bw}(s_l(t)) \odot \mathbf{1}_{\mathcal{Q}^t})$\; \label{step:bw}
+        Execute $a_l(t) = (\{\mathcal{N}^t_b\}, \alpha^t)$ in $\mathcal{E}$, receive $r_l(t)$, $s_l(t+1)$\;
+        Store $(s_l(t), a_l(t), r_l(t), s_l(t+1))$ in $D_l$\;
+      }
+      
+      Compute $r_h(t_k)$ (goodput over coarse slot), observe $s_h(t_{k+1})$\;
+      Store $(s_h(t_k), \beta_{t_k}, r_h(t_k), s_h(t_{k+1}))$ in $D_h$\;
+      
+      \If{update step}{
+        Sample mini-batch $B_h \sim D_h$, $B_l \sim D_l$\;
+        Update $Q_\theta$: $\theta \leftarrow \theta - \lambda_Q \nabla_\theta L_Q(\theta)$ via Eq.~(XX)\;
+        $\theta' \leftarrow \tau \theta + (1-\tau)\theta'$\;
+        Sample $(s,a) \sim B_h$, $m \sim \mathcal{U}(1,K)$, $\epsilon_0 \sim \mathcal{N}(\mathbf{0},\mathbf{I})$\;
+        $\phi \leftarrow \phi - \lambda_\phi \nabla_\phi \|\epsilon_0 - \epsilon_\phi(\sqrt{\bar{\alpha}_m}a + \sqrt{1-\bar{\alpha}_m}\epsilon_0, s, m)\|^2$\;
+        Compute GAE advantages $\hat{A}_t$ for $B_l$\;
+        Update $\pi_l$: $\theta_l \leftarrow \theta_l + \lambda_l \nabla_{\theta_l} (L^{CLIP} - c_1 L^V)$ via Eqs.~(XX,~XX)\;
+      }
+    }
+  }
+\end{algorithm}
+
+\section{EXPERIMENTS}
+
+\begin{table}[t]
+  \caption{Statistics of LLM Serving Datasets}
+  \label{dataset}
+\begin{tabular}{l|llllll}
+\toprule
+Dataset                                & Metric & Mean  & Std   & P50  & P90   & P95   \\ \midrule
+\multirow{2}{*}{\makecell[l]{Azure\\ Conversation}}    & Input  & 1155  & 1109  & 1020 & 2735  & 4083  \\
+                                       & Output & 211   & 163   & 129  & 424   & 451   \\ \cmidrule{1-7}
+\multirow{2}{*}{\makecell[l]{Azure\\ Code}}            & Input  & 2048  & 1974  & 1469 & 5187  & 7303  \\
+                                       & Output & 28 & 60 & 13   & 55    & 90    \\ \cmidrule{1-7}
+\multirow{2}{*}{\makecell[l]{MoonCake\\ Conversation}} & Input  & 12035 & 15801 & 6909 & 27367 & 39550 \\
+                                       & Output & 343   & 250   & 350  & 597   & 698   \\ \cmidrule{1-7}
+\multirow{2}{*}{\makecell[l]{MoonCake\\ Toolagent}}    & Input  & 8596  & 11003 & 6346 & 16806 & 26111 \\
+                                       & Output & 182   & 242   & 30   & 507   & 600   \\ \bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Experimental Setup}
+
+\noindent\textbf{Datasets}. We evaluate the performance of HiBRA on real-world 5G wireless network traces \cite{liu2024sky} and LLM serving datasets, including Azure LLM inference trace 2023 \cite{patel2024splitwise} and MoonCake trace \cite{mooncake}. The wireless network traces contain the uplink throughput of the drone under 5G communication mode. We extract the spectrum efficiency by dividing the uplink throughput by the corresponding bandwidth. Then, we divide the overall trace into multiple ED traces. 
+Two LLM serving traces both contain the input and output length of requests in different scenarios. The statistics of datasets are displayed in Table \ref{dataset}. Since each ED only generates a maximum of one request per time slot, we set the maximum request number to the number of EDs.
+
+\noindent\textbf{Evaluation Metrics}. We evaluate the performance of HiBRA framework using the following metrics: \textit{1) Goodput}: Completed requests per second that satisfy TTFT and TPOT SLOs, reflecting effective throughput under SLO constraints.
+\textit{2) P99 TTFT}: 99th-percentile time to first token across all requests.
+\textit{3) P99 TPOT}: 99th-percentile time per output token across all requests.
+
+\noindent\textbf{Baselines}. To comprehensively evaluate the performance of the proposed method, we select the following 8 baselines, including heuristic-based methods and DRL-based methods.
+\begin{itemize}
+  \item \textit{Arrow} \cite{Arrow}: This algorithm introduces a heuristic-based method to adjust the computation resource allocation based on the relative load of the prefill and decode phases. It uses average bandwidth allocation and first-come, first-served (FCFS) non-waiting batching strategy.
+
+  \item \textit{Bucket} \cite{BucketServe}: This algorithm employs a bucket-based request batching method to group requests into size-homogeneous buckets for padding overhead reduction. It uses average bandwidth allocation and static computation resource allocation.
+
+  \item \textit{Arrow+Bucket}: This algorithm combines the Arrow method for computation resource allocation and the bucket-based method for request batching. It uses average bandwidth allocation.
+
+  \item \textit{Option-Critic} \cite{option-critic}: This algorithm jointly learns the high-level policy, low-level policies, and option termination functions in an end-to-end manner under a shared critic.
+
+  \item \textit{H-PPO}: This algorithm applies Gaussian policy PPO \cite{PPO} algorithm to learn the computation resource allocation policy, and a PtrNet-inspired network for joint batching and bandwidth allocation.
+
+  \item \textit{SAC-PtrNet}: This algorithm employs Soft Actor-Critic (SAC) \cite{SAC} algorithm to learn the computation resource allocation policy and a PtrNet-inspired network for joint batching and bandwidth allocation.
+
+  \item \textit{TD3-PtrNet}: This algorithm adopts Twin Delayed Deep Deterministic Policy Gradient (TD3) \cite{TD3} algorithm to learn the computation resource allocation policy and a PtrNet-inspired network for joint batching and bandwidth allocation.
+
+  \item \textit{Static}: This algorithm adopts a static computation resource allocation, average bandwidth allocation, FCFS non-waiting batching strategy. The static computation resource allocation ratio is set according to the average prefill and decode load over the entire trace (also used in all other baselines if not specified).
+\end{itemize}
+
+\noindent\textbf{Parameter Settings}. In our simulation experiments, the coarse scale time slot length is set to 4 times the fine scale time slot. The fine-scale time slot length is determined by the trace number and arrival rates.
+The total bandwidth is set to 20 MHz. The number of EDs is set to 10. Due to significantly different input/output length distributions across datasets, the inference workloads vary by orders of magnitude. To avoid fully overloaded or underutilized, we choose reasonable spectrum efficiency levels, server capacities, and arrival rates for different datasets to place methods in a comparable setting. Specifically, we set $0.35\,\text{bps/Hz}, 4\,\text{TFLOPS}, 4\,\text{GB}$ for Azure traces, and $4.5\,\text{bps/Hz}, 40\,\text{TFLOPS}, 48\,\text{GB}$ for MoonCake traces. The arrival rates is set to $8\,\text{requests/s}$  (RPS) for Azure Conversation, $36\,\text{RPS}$ for Azure Code, $8\,\text{RPS}$ for MoonCake Conversation, and $13\,\text{RPS}$ for MoonCake Toolagent.
+The expected TTFT and TPOT are set to $2\,\text{s}$ and $20\,\text{ms}$.  We configure the LLM model parameters according to Llama-3.2-1B \footnote{https://huggingface.co/meta-llama/Llama-3.2-1B}, where the number of Transformer layers $M=16$, $d_1=2048$, $d_2=64$, $d_3=8192$, and number of attention heads $I=32$.
+The number of diffusion steps is set to 5, $\lambda_a = 6\times 10^{-3}$ and $\lambda_\phi = 3\times 10^{-4}$, $\gamma_h = \gamma_l = 0.99$, $\lambda_g = 0.95$, $c_1 = 0.5$.
+
+
+
+\begin{table*}[]
+  \caption{Performance comparison of HiBRA and baselines on different datasets.}
+  \label{performance}
+\begin{tabular}{ccccccccccc}
+\toprule
+\textbf{Dataset} & \textbf{Metric }
+& \textbf{Static }
+& \textbf{Arrow }
+& \textbf{Bucket} 
+& \begin{tabular}[c]{@{}c@{}}\textbf{Arrow}\\ \textbf{+Bucket}\end{tabular} 
+& \begin{tabular}[c]{@{}c@{}}\textbf{Option}\\ \textbf{-Critic}\end{tabular} 
+& \textbf{H-PPO} 
+& \begin{tabular}[c]{@{}c@{}}\textbf{SAC}\\ \textbf{-PtrNet}\end{tabular} 
+& \begin{tabular}[c]{@{}c@{}}\textbf{TD3}\\ \textbf{-PtrNet}\end{tabular} 
+& \textbf{\begin{tabular}[c]{@{}c@{}}\textbf{HiBRA}\\ \textbf{(Ours)}\end{tabular}} \\ 
+\midrule
+\addlinespace[0.3em]
+\multirow{3}{*}{\begin{tabular}[c]{@{}c@{}}Azure \\ Conversation\\ (8 RPS)\end{tabular}}
+& Goodput (RPS) $\uparrow$ 
+& 7.07 & 7.43 & 6.37 & 7.41 & 7.55 & 7.12 & 7.49 & 7.46 & {\ul \textbf{7.71}} \\
+& \,\,P99 TTFT (s)\,\,\, $\downarrow$ 
+& 5.99 & 3.49 & 6.8 & 3.57 & 5.33 & 7.78 & 4.46 & 4.16 & {\ul \textbf{3.59}} \\
+& P99 TPOT (ms) $\downarrow$ 
+& 11.19 & 9.21 & 10.22 & 8.36 & 10.06 & 11.47 & 9.83 & {\ul \textbf{7.99}} & 8.33 \\ 
+\hline
+\multirow{3}{*}{\begin{tabular}[c]{@{}c@{}}Azure \\ Code\\ (33 RPS)\end{tabular}}
+& Goodput (RPS) $\uparrow$ 
+& 1.494 & 23.54 & 17.65 & 24.21 & 26.23 & 28.95 & 28.13 & 29.18 & {\ul \textbf{30.95}} \\
+& \,\,P99 TTFT (s)\,\,\, $\downarrow$ 
+& 44.22 & 3.63 & 3.48 & 3.71 & 2.71 & 2.92 & 10.34 & 4.30 & {\ul\textbf{2.07}} \\
+& P99 TPOT (ms) $\downarrow$ 
+& 28.8 & {\ul\textbf{12.16}} & 16.19 & 12.29 & 17.06 & 18.59 & 18.99 & 16.93 & 19.18 \\ 
+\hline
+\multirow{3}{*}{\begin{tabular}[c]{@{}c@{}}MoonCake \\ Conversation\\ (8 RPS)\end{tabular}}
+& Goodput (RPS) $\uparrow$ 
+& 2.19 & 6.16 & 6.23 & 6.28 & 6.79 & 6.27 & 6.62 & 6.81 & {\ul\textbf{7.07}} \\
+& \,\,P99 TTFT (s)\,\,\, $\downarrow$ 
+& 16.86 & 10.98 & 13.75 & {\ul\textbf{7.98}} & 9.06 & 6.98 & 12.99 & 10.18 & 8.61 \\
+& P99 TPOT (ms) $\downarrow$ 
+& 14.83 & 13.43 & {\ul\textbf{6.74}} & 12.32 & 6.76 & 11.21 & 7.89 & 8.81 & 7.09 \\ 
+\hline
+\multirow{3}{*}{\begin{tabular}[c]{@{}c@{}}MoonCake \\ Toolagent\\ (13 RPS)\end{tabular}}
+& Goodput (RPS) $\uparrow$ 
+& 10.55 & 11.34 & 11.84 & 12.06 & 12.41 & 11.95 & 12.25 & 12.31 & {\ul\textbf{12.75}} \\
+& \,\,P99 TTFT (s)\,\,\, $\downarrow$ 
+& 8.09 & 8.98 & 5.98 & 5.10 & 5.48 & 5.18 & 4.75 & 4.09 & {\ul\textbf{4.03}} \\
+& P99 TPOT (ms) $\downarrow$ 
+& 12.2 & {\ul\textbf{5.67}} & 12.5 & 10.43 & 7.94 & 8.78 & 6.42 & 7.64 & 5.78 \\ 
+\bottomrule
+\end{tabular}
+\end{table*}
+
+
+
+\subsection{Performance Comparison}
+Table \ref{performance} reports the goodput achieved by HiBRA and all baselines across different datasets. HiBRA consistently delivers the highest goodput in every evaluated scenario, demonstrating robust performance across diverse workloads.
+Static allocation performs competitively on Azure Conversation and MoonCake Toolagent, but degrades significantly on the other datasets. This discrepancy stems from workload heterogeneity. In Azure Conversation, approximately 94\% of the computational demand is dominated by the decode phase, which aligns well with static resource partitioning. In contrast, the remaining datasets exhibit more dynamic execution patterns, where around 70\% of the demand originates from the prefill phase and varies substantially over time. Such dynamics reduce the effectiveness of static allocation and lead to underutilization or congestion.
+
+Arrow, Bucket, and Arrow+Bucket achieve moderate goodput but consistently underperform compared to learning-based approaches. This behavior can be attributed to three inherent limitations. First, Arrow's threshold-based, decode-first heuristic becomes fragile under mild overload. While Arrow and its variants often reduce P99 TPOT, aggressively prioritizing decoding delays prefill execution, causing queue buildup and ultimately reducing goodput. Moreover, selecting an appropriate threshold is challenging in practice under highly dynamic workloads. Second, Arrow relies on instantaneous load measurements, which are noisy under stochastic arrivals and often misrepresent near-future demand, resulting in frequent resource mismatches and degraded goodput. Third, bucket-based batching is sensitive to request length distributions. When request lengths vary widely, as observed in the Azure Code and MoonCake Conversation traces, bucket size selection becomes critical. Inappropriate bucket sizes lead to excessive padding overhead or insufficient batching benefits, both of which can significantly reduce goodput.
+Across all datasets, HiBRA achieves an up to 1.75$\times$ higher goodput compared to the existing heuristic-based scheduling methods. 
+
+In contrast, RL-based approaches, including HiBRA, Option-Critic, H-PPO, SAC-PtrNet, and TD3-PtrNet, exhibit stronger adaptability by learning policies that dynamically adjust resource allocation in response to changing system states. HiBRA further improves upon these methods, achieving 2.12\% to 18\% higher goodput. This advantage stems from HiBRA's diffusion-based policy networks, which more effectively model the complex mapping between system dynamics and optimal scheduling decisions.
+Figure \ref{convergence_comparison} compares the convergence behavior of HiBRA and RL-based baselines. HiBRA not only converges more rapidly but also stabilizes at a higher goodput level, highlighting the superior learning efficiency and optimization capability enabled by its advanced policy architecture.
+
+
+
+
+
+
+\subsection{Ablation Study}
+  
+
+\begin{table}[t]
+  
+  \caption{Ablation study of HiBRA across four datasets. Underlined results represent the best performance}
+\begin{tabular}{cccccc}
+\toprule
+\textbf{Dataset} & \textbf{Metric} & \begin{tabular}[c]{@{}c@{}}\textbf{w/o}\\ \textbf{BA}\end{tabular} & \begin{tabular}[c]{@{}c@{}}\textbf{w/o}\\ \textbf{Batching}\end{tabular} & \begin{tabular}[c]{@{}c@{}}\textbf{w/o}\\ \textbf{CRA}\end{tabular} & \textbf{HiBRA} \\ \midrule
+\multirow{3}{*}{\begin{tabular}[c]{@{}c@{}}Azure \\ Conversation\end{tabular}} & \,Goodput\,\, $\uparrow$ & 7.18 & 5.99 & 6.73 & {\ul 7.71} \\
+ & P99 TTFT $\downarrow$ &  4.41 & 7.15 & 6.01 & {\ul3.59} \\
+ & P99 TPOT $\downarrow$ & 10.92 & 13.04 & 10.73 & {\ul 8.33} \\ \hline
+\multirow{3}{*}{\begin{tabular}[c]{@{}c@{}}Azure \\ Code\end{tabular}} & \,Goodput\,\,  $\uparrow$ & 27.35 & 6.39 & 20.85 & {\ul 30.95} \\
+ & P99 TTFT $\downarrow$ & 3.48 & 10.66 & 5.32 & {\ul 2.07} \\
+ & P99 TPOT $\downarrow$ & 19.52 & 22.14 & 23.76 & {\ul 19.18} \\ \hline
+\multirow{3}{*}{\begin{tabular}[c]{@{}c@{}}MoonCake \\ Conversation\end{tabular}} & \,Goodput\,\,  $\uparrow$ & 6.68 & 1.615 & 6.43 & {\ul 7.07} \\
+ & P99 TTFT $\downarrow$ & 19.54 & 32.82 & 19.88 & {\ul 8.61} \\
+ & P99 TPOT $\downarrow$ & 8.10 & 10.87 & 7.36 & {\ul 7.09} \\ \hline
+\multirow{3}{*}{\begin{tabular}[c]{@{}c@{}}MoonCake \\ Toolagent\end{tabular}} & \,Goodput\,\,  $\uparrow$ & 11.89 & 9.67 & 12.21 & {\ul 12.75} \\
+ & P99 TTFT $\downarrow$ & 8.19 & 26.45 & 4.89 & {\ul 4.03} \\
+ & P99 TPOT $\downarrow$ & 6.15 & 12.90 & {\ul 5.49} & 5.78 \\ \bottomrule
+\end{tabular}
+\label{ablation1}
+\end{table}
+
+To investigate the effectiveness of each component in HiBRA, we conduct ablation studies by removing or replacing respective components and evaluating the performance impact. Specifically, we consider the following variants: \textit{1) HiBRA w/o BA}: This variant removes the bandwidth allocation component and uses average bandwidth allocation instead. \textit{2) HiBRA w/o Batching}: This variant removes the batching component and uses FCFS non-waiting batching strategy instead. \textit{3) HiBRA w/o CRA}: This variant removes the computation resource allocation component and uses static computation resource allocation instead. 
+The ablation results are presented in Table \ref{ablation1}. From the results, we can observe that removing any of the components leads to a significant performance degradation, indicating that each component plays a crucial role in achieving optimal performance. Notably, removing the computation resource allocation component results in the most significant performance drop, highlighting its importance in adapting to dynamic system states. These findings validate the effectiveness of the hierarchical structure and advanced policy networks in HiBRA.
+
+Moreover, we investigate the impact of diffusion steps on the performance of HiBRA. As shown in Figure \ref{diffusion_steps}, increasing the number of diffusion steps from 5 to 15 yields worse performance and slower convergence. This indicates that 5 diffusion steps are sufficient to capture the complex relationship between system state and optimal computation resource allocation strategy in our problem setting. Increasing the number of diffusion steps may lead to overfitting and increased computational overhead without significant performance gains.
+Hence, we set the number of diffusion steps to 5 in our experiments.
+
+
+\begin{figure}[htbp]
+    \centering
+    \begin{subfigure}[t]{0.23\textwidth} % [b]=底部对齐，可选[t][c]
+        \includegraphics[width=\textwidth]{Convergence.png}
+        \caption{Convergence on Azure Code.}
+        \label{convergence_comparison}
+    \end{subfigure}
+    \hfill % 自动填充中间间距
+    \begin{subfigure}[t]{0.23\textwidth}
+        \includegraphics[width=\textwidth]{goodput_ds.png}
+        \caption{Impact of diffusion steps}
+        \label{diffusion_steps}
+    \end{subfigure}
+    \caption{Convergence comparison of RL-based methods and impact of diffusion steps.}
+    \label{fig:convergence}
+\end{figure}
+
+\section{CONCLUSION}
+In this paper, we propose HiBRA, a hierarchical reinforcement learning framework for edge LLM inference optimization. We first formulate the joint batching and multidimensional resource allocation problem as a throughput maximization problem under request-level latency constraints. At the low-level, we design a PtrNet-inspired autoregressive policy to make joint batching and bandwidth allocation decisions. It can handle variable state and action dimensions caused by stochastic request arrivals, and capture the coupling between batching and bandwidth allocation. At the high-level, we develop a diffusion-based computation resource allocation policy network to capture the complex relationship between system state and optimal computation resource allocation strategy. Extensive experiments on real-world datasets demonstrate that HiBRA significantly outperforms existing methods in terms of system goodput.
+
+
+\bibliographystyle{IEEEtran}
+\bibliography{ref}
+
+
+\newpage
+
+
+
+
+
+
+\vfill
+
+\end{document}
+
+

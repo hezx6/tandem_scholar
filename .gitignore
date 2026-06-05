@@ -1,0 +1,51 @@
+# ── Secrets & credentials ──
+.env
+*.key
+*.pem
+credentials.*
+
+# ── Internal agent state (temporary / sensitive) ──
+.memory/
+.tasks/
+.team/
+.transcripts/
+.task_outputs/
+.worktrees/
+.scheduled_tasks.json
+
+# ── Python ──
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# ── LaTeX build artifacts ──
+*.aux
+*.log
+*.out
+*.toc
+*.blg
+*.bbl
+*.fdb_latexmk
+*.fls
+*.synctex.gz
+*.nav
+*.snm
+*.vrb
+*.bcf
+*.run.xml
+
+# ── IDE / editor ──
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ── OS ──
+.DS_Store
+Thumbs.db

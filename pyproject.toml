@@ -1,0 +1,17 @@
+[project]
+name = "tandem-scholar"
+version = "0.1.0"
+description = "An AI agent harness for academic paper writing — draft, research, revise, and polish scholarly manuscripts"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "anthropic>=0.39.0",
+    "python-dotenv>=1.0.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
