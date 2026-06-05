@@ -8,24 +8,6 @@ Tandem Scholar was born from a systematic analysis of [learn-claude-code](https:
 
 > **"The model IS the agent. The harness is the vehicle."** — Agency (perception, reasoning, action) comes from model training, not from external orchestration code. The harness provides tools, knowledge, context management, and permission boundaries — the model drives.
 
-### What Was Learned
-
-From the source project, we identified a clean separation between **universal harness architecture** (≈60% reusable) and **domain-specific skin** (≈40% to rewrite):
-
-| Layer | Component | Reuse | Adaptation for Academic Writing |
-|-------|-----------|-------|-------------------------------|
-| **Core** | Agent Loop | ✅ 95% | Unchanged — `while tool_use` is universal |
-| **Core** | Tool Dispatch | ✅ 90% | Unchanged — handler-map pattern is universal |
-| **Core** | Context Compaction | ✅ 85% | Micro/auto/manual compression; preserve `read_file` + `fetch_paper` + `compile_latex` results |
-| **Core** | Background Tasks | ✅ 90% | Unchanged — threaded execution + notification drain |
-| **Planning** | TodoWrite | 🔧 60% | Tracking mechanism reusable; task semantics shifted from "code" to "paper sections" |
-| **Planning** | Task System | 🔧 40% | JSON persistence + dependency graph reusable; task model rewritten for papers (section, word_count, paper_id) |
-| **Collaboration** | Subagents | 🔧 70% | Fresh-context isolation unchanged; subagent tools + system prompt adapted |
-| **Collaboration** | Agent Teams | 🔧 80% | MessageBus + lifecycle (spawn/work/idle/shutdown) reusable; roles shifted (lead-author, literature-guru, editor) |
-| **Knowledge** | Skill Loader | 🔧 50% | YAML frontmatter + on-demand loading reusable; skills entirely rewritten for academic domain |
-| **Tools** | Base Tools | ✅ 95% | bash/read/write/edit unchanged |
-| **Tools** | Domain Tools | ❌ 0% | Built from scratch: `search_papers`, `fetch_paper`, `compile_latex`, `check_grammar`, `manage_bibliography`, `extract_citation` |
-| **Prompt** | System Prompt | 🔧 20% | Structure referenceable; content completely rewritten for academic writing persona |
 
 ### Architecture Decision: Why This Structure
 
