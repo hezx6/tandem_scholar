@@ -132,8 +132,9 @@ def log_hook(block) -> None:
 
 def large_output_hook(block, output: str) -> None:
     """PostToolUse hook: warn about oversized outputs."""
+    name = block.get("name") if isinstance(block, dict) else getattr(block, "name", "?")
     if len(str(output)) > 100_000:
-        print(f"\033[33m[HOOK] large output from {block.name}: " f"{len(str(output))} chars\033[0m")
+        print(f"\033[33m[HOOK] large output from {name}: " f"{len(str(output))} chars\033[0m")
 
 
 def user_prompt_hook(query: str) -> None:

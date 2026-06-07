@@ -23,9 +23,11 @@ Usage:
     python main.py
 
 Environment variables (.env):
-    MODEL_ID              Anthropic model ID
-    FALLBACK_MODEL_ID     Fallback on 529 overload
-    ANTHROPIC_BASE_URL    (optional) Custom API endpoint
+    MODEL                 Default model ID
+    CLOUD_BASE_URL        OpenAI-compatible API endpoint
+    CLOUD_API_KEY         API key for cloud model
+    LOCAL_BASE_URL        Local model endpoint (optional)
+    LOCAL_MODEL           Local model name (optional)
 """
 
 import json
@@ -37,12 +39,11 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from anthropic import Anthropic
 from dotenv import load_dotenv
 
 load_dotenv(override=True)
 
-from tandem_scholar.config import ANTHROPIC_BASE_URL, MODEL, WORKDIR
+from tandem_scholar.config import MODEL, WORKDIR
 from tandem_scholar.core.background import BackgroundManager
 from tandem_scholar.core.context_compact import CompactionManager, compact_history, reactive_compact
 from tandem_scholar.core.cron import CronScheduler
@@ -65,13 +66,14 @@ from tandem_scholar.collaboration.worktree import (
 from tandem_scholar.knowledge.memory import MemoryManager
 from tandem_scholar.knowledge.manuscript_memory import ManuscriptMemory
 from tandem_scholar.knowledge.skill_loader import SkillLoader
+from tandem_scholar.core.model_router import ModelRouter
+from tandem_scholar.core.hooks import on_model_select
 from tandem_scholar.planning.task_system import TaskManager
 from tandem_scholar.planning.todo import TodoManager
 from tandem_scholar.plugins.mcp import MCPManager
 from tandem_scholar.tools.academic_tools import create_academic_tools
 from tandem_scholar.tools.base_tools import create_base_tools
-
-client = Anthropic(base_url=ANTHROPIC_BASE_URL)
+from tandem_scholar.tools.kg_tools import create_kg_tools
 
 # ---------------------------------------------------------------------------
 # Global instances
@@ -95,6 +97,7 @@ register_hook("PostToolUse", _on_file_write)
 # Initial scan on startup
 MANUSCRIPT_MEMORY.refresh()
 
+ROUTER = ModelRouter()
 BG = BackgroundManager()
 BUS = MessageBus()
 PROTOCOLS = ProtocolManager()
@@ -111,6 +114,7 @@ rounds_since_todo = 0
 # ---------------------------------------------------------------------------
 TOOLS = create_base_tools(todo=TODO)
 TOOLS.merge(create_academic_tools())
+TOOLS.merge(create_kg_tools())
 
 TOOLS.register(name="load_skill", description="Load specialized knowledge by name.", parameters={"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}, handler=lambda name: SKILLS.load(name))
 
@@ -334,8 +338,12 @@ def _format_cron_list(jobs: list) -> str:
 def assemble_system_prompt() -> str:
     sections = [
         f"You are Tandem Scholar, an AI academic writing agent working at {WORKDIR}.",
-        "## Skills Available (use load_skill to access)",
+        "",
+        "## Available Skills (use load_skill to access detailed instructions)",
         SKILLS.descriptions,
+        "",
+        "## Available Tools",
+        "You have access to tools like read_file, write_file, edit_file, grep_search, " "bash, compile_latex, and many more. These are passed to you via the API's tools parameter. " "Use them freely — they are always available.",
         "",
         "## Task Tracking",
         "Use task_create / task_update / task_list for multi-section paper planning.",
@@ -349,10 +357,37 @@ def assemble_system_prompt() -> str:
     if manuscript_ctx:
         sections.append("")
         sections.append(manuscript_ctx)
+    # KG Memory — inject schema summary
+    try:
+        from tandem_scholar.knowledge.kg_memory import KGMemoryManager
+
+        kg = KGMemoryManager()
+        kg.connect()
+        kg_summary = kg.schema_summary()
+        if kg_summary:
+            sections.append("")
+            sections.append(kg_summary)
+    except Exception:
+        pass  # KG unavailable — silent degrade
     mcp_names = MCP.server_names
     if mcp_names:
         sections.append("")
         sections.append(f"Connected MCP servers: {', '.join(mcp_names)}")
+    sections.append("")
+    sections.append("## GraphRAG Retrieval Strategy (Intent-driven)")
+    sections.append("Before writing, classify your intent and choose the right tool:")
+    sections.append("")
+    sections.append("| Intent | Strategy | Tool |")
+    sections.append("|--------|----------|------|")
+    sections.append("| Explain a concept/method | Entity lookup → KG only | `search_entity` |")
+    sections.append("| Compare two methods | Relation reasoning → subgraph | `explore_relation` |")
+    sections.append("| Summarize a single paper | Local structure → subgraph | `get_paper_subgraph` |")
+    sections.append("| Need exact quote/data | KG → paper IDs → vector RAG | `retrieve_chunks` |")
+    sections.append("")
+    sections.append("**Principle: Summary first, evidence on demand.** ")
+    sections.append("Use `search_entity`/`explore_relation`/`get_paper_subgraph` for structure. ")
+    sections.append("ONLY call `retrieve_chunks` when you need precise numbers, quotes, or ")
+    sections.append("detailed evidence that the graph summaries don't provide.")
     sections.append("")
     sections.append("## Important")
     sections.append("- Never fabricate citations or data.")
@@ -399,18 +434,32 @@ def agent_turn(messages: list):
         tools, handlers = MCP.assemble_tool_pool(TOOLS.definitions, HANDLERS)
         system_prompt = assemble_system_prompt()
 
+        # --- Model Router: decide which model to use ---
+        last_user_msg = ""
+        for m in reversed(messages):
+            if m["role"] == "user" and isinstance(m.get("content"), str):
+                last_user_msg = m["content"]
+                break
+        decision = ROUTER.route(
+            message=last_user_msg,
+            tool_names=list(TOOLS.tool_names),
+        )
+        on_model_select(decision)
+        active_client, active_model = ROUTER.get_client(decision)
+
         try:
-            response = with_retry(
-                lambda: client.messages.create(
-                    model=state.current_model,
-                    system=system_prompt,
-                    messages=messages,
-                    tools=tools,
-                    max_tokens=max_tokens,
-                ),
-                state,
+            result = ROUTER.create(
+                decision,
+                model=active_model,
+                system=system_prompt,
+                messages=messages,
+                tools=tools,
+                max_tokens=max_tokens,
             )
+            # CLI mode: always has tools, so create() returns (stop_reason, content)
+            stop_reason, content = result
         except Exception as exc:
+            ROUTER.report_error(decision.provider)
             if is_prompt_too_long_error(exc) and not state.has_attempted_reactive_compact:
                 messages[:] = reactive_compact(messages)
                 state.has_attempted_reactive_compact = True
@@ -418,18 +467,18 @@ def agent_turn(messages: list):
             messages.append({"role": "assistant", "content": [{"type": "text", "text": f"[Error] {type(exc).__name__}: {exc}"}]})
             return
 
-        if response.stop_reason == "max_tokens":
-            new_max = handle_max_tokens(messages, response, state)
+        messages.append({"role": "assistant", "content": content})
+
+        if stop_reason == "max_tokens":
+            new_max = handle_max_tokens(messages, {"stop_reason": "max_tokens", "content": content}, state)
             if new_max < 0:
                 return
             if new_max > max_tokens:
                 max_tokens = new_max
                 continue
-            messages.append({"role": "assistant", "content": response.content})
             continue
 
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
+        if stop_reason != "tool_use":
             trigger_hooks("Stop", messages)
             return
 

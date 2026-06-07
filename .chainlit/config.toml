@@ -8,6 +8,11 @@ session_timeout = 3600
 # Duration (in seconds) of the user session expiry
 user_session_timeout = 1296000  # 15 days
 
+# WebSocket ping interval (seconds) — keep connection alive during long LLM calls
+# Default is 20s, increase for slow models
+ws_ping_interval = 10
+ws_ping_timeout = 300
+
 # Enable third parties caching (e.g., LangChain cache)
 cache = false
 
@@ -101,6 +106,9 @@ name = "Tandem Scholar"
 description = "AI Academic Writing Agent"
 
 default_theme = "dark"
+
+[CDP]
+port = 8080
 
 # default_theme = "dark"
 

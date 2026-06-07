@@ -46,6 +46,15 @@ build/
 *.swo
 *~
 
+# ── Paper assets (large binary / generated) ──
+paper_kg/paper_pdf/
+paper_kg/paper_md/
+paper_kg/chroma_db/
+paper_kg/Models/
+
+# ── Manuscript build output ──
+manuscript/build/
+
 # ── OS ──
 .DS_Store
 Thumbs.db

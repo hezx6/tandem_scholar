@@ -18,20 +18,22 @@ import json
 import time
 from pathlib import Path
 
-from anthropic import Anthropic
+from openai import OpenAI
 
 from tandem_scholar.config import (
-    ANTHROPIC_BASE_URL,
+    CLOUD_BASE_URL,
+    CLOUD_API_KEY,
+    CLOUD_MODEL,
     CONTEXT_LIMIT,
     KEEP_RECENT_TOOL_RESULTS,
-    MODEL,
     PERSIST_THRESHOLD,
     TOKEN_THRESHOLD,
     TOOL_RESULTS_DIR,
     TRANSCRIPT_DIR,
 )
 
-client = Anthropic(base_url=ANTHROPIC_BASE_URL)
+client = OpenAI(base_url=CLOUD_BASE_URL, api_key=CLOUD_API_KEY) if CLOUD_API_KEY else None
+DEFAULT_MODEL = CLOUD_MODEL
 
 # Tools whose results should NEVER be cleared (reference material)
 PRESERVE_RESULT_TOOLS = {"read_file", "fetch_paper", "compile_latex"}
@@ -206,8 +208,8 @@ def auto_compact(messages: list, focus: str = "") -> list:
     if focus:
         focus_instruction = f" Pay special attention to preserving details about: {focus}."
 
-    response = client.messages.create(
-        model=MODEL,
+    response = client.chat.completions.create(
+        model=DEFAULT_MODEL,
         messages=[
             {
                 "role": "user",
@@ -223,10 +225,7 @@ def auto_compact(messages: list, focus: str = "") -> list:
         max_tokens=2000,
     )
 
-    summary = next(
-        (block.text for block in response.content if hasattr(block, "text")),
-        "No summary generated.",
-    )
+    summary = response.choices[0].message.content or "No summary generated."
 
     return [
         {
@@ -243,18 +242,12 @@ def summarize_history(messages: list) -> str:
     """Ask the LLM to summarise the conversation."""
     conversation = json.dumps(messages, default=str)[:80_000]
     prompt = "Summarise this conversation for continuity. Include: " "1) What was accomplished, 2) Current state, " "3) Key decisions made, 4) Open questions. " "Be concise but preserve critical details.\n\n" + conversation
-    response = client.messages.create(
-        model=MODEL,
+    response = client.chat.completions.create(
+        model=DEFAULT_MODEL,
         messages=[{"role": "user", "content": prompt}],
         max_tokens=2000,
     )
-    return (
-        next(
-            (block.text for block in response.content if hasattr(block, "text")),
-            "",
-        )
-        or "(empty summary)"
-    )
+    return response.choices[0].message.content or "(empty summary)"
 
 
 def compact_history(messages: list) -> list:

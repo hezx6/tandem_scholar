@@ -5,10 +5,14 @@ description = "An AI agent harness for academic paper writing — draft, researc
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "anthropic>=0.39.0",
     "chainlit>=2.11.1",
+    "magic-pdf[full]>=0.6.1",
+    "modelscope>=1.37.1",
+    "openai>=1.0.0",
+    "opencv-python>=4.13.0.92",
     "python-dotenv>=1.0.0",
     "pyyaml>=6.0",
+    "ultralytics>=8.4.60",
 ]
 
 [project.optional-dependencies]
@@ -16,3 +20,7 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
 ]
+
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true

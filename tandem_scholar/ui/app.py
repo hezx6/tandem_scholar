@@ -7,8 +7,10 @@ Start with:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import re
 import sys
 from datetime import datetime
 
@@ -16,9 +18,8 @@ from datetime import datetime
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import chainlit as cl
-from anthropic import Anthropic
 
-from tandem_scholar.config import ANTHROPIC_BASE_URL, MODEL, WORKDIR
+from tandem_scholar.config import MODEL, WORKDIR
 from tandem_scholar.core.background import BackgroundManager
 from tandem_scholar.core.context_compact import CompactionManager, compact_history
 from tandem_scholar.core.cron import CronScheduler
@@ -35,12 +36,15 @@ from tandem_scholar.planning.todo import TodoManager
 from tandem_scholar.plugins.mcp import MCPManager
 from tandem_scholar.tools.academic_tools import create_academic_tools
 from tandem_scholar.tools.base_tools import create_base_tools
+from tandem_scholar.tools.kg_tools import create_kg_tools
 from tandem_scholar.collaboration.subagent import run_subagent
+from tandem_scholar.core.model_router import ModelRouter, _fix_markdown
+from tandem_scholar.core.hooks import on_model_select
 
 # ---------------------------------------------------------------------------
 # Shared state (same as main.py)
 # ---------------------------------------------------------------------------
-client = Anthropic(base_url=ANTHROPIC_BASE_URL)
+ROUTER = ModelRouter()
 TODO = TodoManager()
 SKILLS = SkillLoader()
 TASK_MGR = TaskManager()
@@ -58,6 +62,7 @@ CRON.start()
 
 TOOLS = create_base_tools(todo=TODO)
 TOOLS.merge(create_academic_tools())
+TOOLS.merge(create_kg_tools())
 
 
 # ---------------------------------------------------------------------------
@@ -174,8 +179,15 @@ def _compile_latex_wrapper(main_file: str, output_dir: str = "") -> str:
 def assemble_system_prompt() -> str:
     sections = [
         f"You are Tandem Scholar, an AI academic writing agent working at {WORKDIR}.",
-        "## Skills Available (use load_skill to access)",
+        "",
+        "## Available Skills (use load_skill to access detailed instructions)",
         SKILLS.descriptions,
+        "",
+        "## Available Tools",
+        "Tools are passed to you via the API's tools parameter, they are always available.",
+        "",
+        "## Read/Write Files",
+        "Unless explicitly specified, do not read the entire document. Instead, determine which parts need to be read or modified based solely on the user's request.",
         "",
         "## Task Tracking",
         "Use task_create / task_update / task_list for multi-section paper planning.",
@@ -187,8 +199,35 @@ def assemble_system_prompt() -> str:
     manuscript_ctx = MANUSCRIPT_MEMORY.context_section()
     if manuscript_ctx:
         sections.extend(["", manuscript_ctx])
+    # KG Memory — inject schema summary
+    try:
+        from tandem_scholar.knowledge.kg_memory import KGMemoryManager
+
+        kg = KGMemoryManager()
+        kg.connect()
+        kg_summary = kg.schema_summary()
+        if kg_summary:
+            sections.append("")
+            sections.append(kg_summary)
+    except Exception:
+        pass  # KG unavailable — silent degrade
     sections.extend(
         [
+            "",
+            "## GraphRAG Retrieval Strategy (Intent-driven)",
+            "Before writing, classify your intent and choose the right tool:",
+            "",
+            "| Intent | Strategy | Tool |",
+            "|--------|----------|------|",
+            "| Explain a concept/method | Entity lookup → KG only | `search_entity` |",
+            "| Compare two methods | Relation reasoning → subgraph | `explore_relation` |",
+            "| Summarize a single paper | Local structure → subgraph | `get_paper_subgraph` |",
+            "| Need exact quote/data | KG → paper IDs → vector RAG | `retrieve_chunks` |",
+            "",
+            "**Principle: Summary first, evidence on demand.** ",
+            "Use `search_entity`/`explore_relation`/`get_paper_subgraph` for structure. ",
+            "ONLY call `retrieve_chunks` when you need precise numbers, quotes, or ",
+            "detailed evidence that the graph summaries don't provide.",
             "",
             "## Important",
             "- Never fabricate citations or data.",
@@ -216,11 +255,22 @@ async def on_message(message: cl.Message):
     messages = cl.user_session.get("messages")
     messages.append({"role": "user", "content": message.content})
 
+    # Create a Step as the thinking panel — supports streaming & auto-scroll
+    thinking_step = cl.Step(name="Thinking", type="reasoning")
+    thinking_step.output = "Waiting..."
+    await thinking_step.send()
+
     # Stream the agent loop
     msg = cl.Message(content="")
     await msg.send()
 
-    await _streaming_agent_loop(messages, msg)
+    await _streaming_agent_loop(messages, msg, thinking_step)
+
+    # Mark thinking complete
+    thinking_step.name = "✅ Answer Complete"
+    thinking_step.type = "reasoning"
+    thinking_step.output = (thinking_step.output or "") + "\n\nDone."
+    await thinking_step.update()
 
     cl.user_session.set("messages", messages)
 
@@ -228,7 +278,7 @@ async def on_message(message: cl.Message):
 # ---------------------------------------------------------------------------
 # Streaming agent loop
 # ---------------------------------------------------------------------------
-async def _streaming_agent_loop(messages: list, msg: cl.Message):
+async def _streaming_agent_loop(messages: list, msg: cl.Message, thinking: cl.Step):
     """Core loop: stream LLM response, display tool calls in compact blocks."""
     max_iterations = 50
     max_tokens = 8000
@@ -236,23 +286,60 @@ async def _streaming_agent_loop(messages: list, msg: cl.Message):
 
     for _ in range(max_iterations):
         round_num += 1
-        _before_llm_hook(messages)
+        print(f"\n============ Round {round_num} ================\n")
+        await _before_llm_hook(messages, thinking)
 
         tools, handlers = MCP.assemble_tool_pool(TOOLS.definitions, HANDLERS)
         system_prompt = assemble_system_prompt()
 
-        # Stream LLM response into current message
-        with client.messages.stream(
-            model=MODEL,
-            system=system_prompt,
-            messages=messages,
-            tools=tools,
-            max_tokens=max_tokens,
-        ) as stream:
-            for text in stream.text_stream:
+        # --- Model Router: decide which model to use ---
+        last_user_msg = ""
+        for m in reversed(messages):
+            if m["role"] == "user" and isinstance(m.get("content"), str):
+                last_user_msg = m["content"]
+                break
+        decision = ROUTER.route(message=last_user_msg, tool_names=list(TOOLS.tool_names))
+        on_model_select(decision)
+        _, active_model = ROUTER.get_client(decision)
+
+        # Show model badge + update thinking step
+        badge = "☁️" if decision.provider == "cloud" else "💻"
+        # await msg.stream_token(f"*[{badge} {active_model}]*\n\n")
+        thinking.output = f" Round {round_num} — [{badge} {active_model}]"
+        await thinking.update()
+
+        # Unified streaming call — text streams in real-time, tool calls collected
+        try:
+            result = ROUTER.create(
+                decision,
+                model=active_model,
+                system=system_prompt,
+                messages=messages,
+                tools=tools,
+                max_tokens=max_tokens,
+            )
+
+            # Stream text chunks to frontend in real-time
+            full_text = ""  # accumulates ALL text for message history
+
+            for text in result:
+                full_text += text
                 await msg.stream_token(text)
 
-        final_message = stream.get_final_message()
+            # After streaming: check for tool calls collected in-stream
+            tool_calls = result.tool_calls
+            stop_reason = result.stop_reason
+
+            # Build content blocks (Anthropic-style) for message history
+            content_blocks = list(tool_calls)  # already in correct format
+
+            if full_text:
+                content_blocks.append({"type": "text", "text": full_text})
+
+            final_message = type("obj", (), {"stop_reason": stop_reason, "content": content_blocks})()
+        except Exception:
+            ROUTER.report_error(decision.provider)
+            raise
         messages.append({"role": "assistant", "content": final_message.content})
         await msg.update()
 
@@ -261,34 +348,38 @@ async def _streaming_agent_loop(messages: list, msg: cl.Message):
             trigger_hooks("Stop", messages)
             return
 
-        # Collect tool calls from this round
-        tool_calls = [b for b in final_message.content if b.type == "tool_use"]
-
         # Build compact tool summary
         lines = []
         results = []
         for block in tool_calls:
-            handler = handlers.get(block.name)
+            handler = handlers.get(block["name"])
             try:
-                output = str(handler(**block.input)) if handler else f"Unknown tool: {block.name}"
+                output = str(handler(**block["input"])) if handler else f"Unknown tool: {block['name']}"
             except Exception as exc:
-                output = f"Tool error ({block.name}): {exc}"
+                output = f"Tool error ({block['name']}): {exc}"
 
             trigger_hooks("PostToolUse", block, output)
-            results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
-            lines.append(f"{_step_icon(block.name)} `{block.name}` → {_step_detail(block.name, dict(block.input))}")
+            # Truncate oversized tool outputs to avoid context blow-up
+            truncated = _truncate_tool_output(output, block.get("id", ""))
+            results.append({"type": "tool_result", "tool_use_id": block["id"], "content": truncated})
+            lines.append(f"{_step_icon(block['name'])} `{block['name']}` → {_step_detail(block['name'], block['input'])}")
 
         if results:
             messages.append({"role": "user", "content": results})
 
+            # Stream tool call info into thinking step
+            tool_lines = "\n".join(lines) if len(lines) <= 10 else "\n".join(lines[:10]) + f"\n... and {len(lines) - 10} more"
+            thinking.output = (thinking.output or "") + "\n\n" + tool_lines
+            await thinking.update()
+
             # Show tools as ONE compact step
-            async with cl.Step(name=f"Round {round_num} — {len(tool_calls)} tools", type="tool") as tool_step:
+            async with cl.Step(name=f"Round {round_num} — Used {len(tool_calls)} tools", type="step") as tool_step:
                 tool_step.output = "\n".join(lines) if len(lines) <= 10 else "\n".join(lines[:10]) + f"\n\n... and {len(lines) - 10} more"
 
             # Refresh memory after file writes
             for block in tool_calls:
-                if block.name in ("write_file", "edit_file"):
-                    MANUSCRIPT_MEMORY.on_file_write(block.input.get("path", ""))
+                if block["name"] in ("write_file", "edit_file"):
+                    MANUSCRIPT_MEMORY.on_file_write(block["input"].get("path", ""))
 
             # Start a fresh message for next round's LLM response
             msg = cl.Message(content="")
@@ -300,15 +391,61 @@ async def _streaming_agent_loop(messages: list, msg: cl.Message):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-def _before_llm_hook(messages: list) -> None:
-    """Pre-LLM hook: cron injects, bg notifs, compaction."""
+
+_THINKING_STRIP = re.compile(r"^.*?</think>\s*", re.DOTALL)
+
+
+def _strip_thinking(text: str) -> str:
+    """Remove thinking/reasoning blocks from text going into message history.
+
+    Handles:
+    - DeepSeek R1:  response...<｜end▁of▁thinking｜></think>actual
+    - Generic: ...</think>actual
+    """
+    if not text:
+        return text
+    # Strip everything up to and including </think>
+    text = _THINKING_STRIP.sub("", text).strip()
+    # Also strip  response prefix (DeepSeek alternate format)
+    text = re.sub(r"^ response\s*", "", text).strip()
+    return text
+
+
+def _truncate_tool_output(output: str, tool_use_id: str = "", max_chars: int = 30_000) -> str:
+    """Truncate oversized tool output, persisting full content to disk."""
+    if len(output) <= max_chars:
+        return output
+    from pathlib import Path
+    from tandem_scholar.config import TOOL_RESULTS_DIR
+
+    TOOL_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    path = TOOL_RESULTS_DIR / f"{tool_use_id}.txt" if tool_use_id else TOOL_RESULTS_DIR / "unknown.txt"
+    if not path.exists():
+        path.write_text(output)
+    return (
+        f"<persisted-output>\n" f"Full output saved to: {path}\n" f"Preview (first {max_chars // 2} chars):\n" f"{output[:max_chars // 2]}\n" f"... (truncated, {len(output) - max_chars // 2} more chars)\n" f"</persisted-output>"
+    )
+
+
+async def _before_llm_hook(messages: list, thinking: cl.Step | None = None) -> None:
+    """Pre-LLM hook: cron injects, bg notifs, compaction. Updates thinking step."""
+    updates: list[str] = []
+
     for job in CRON.consume():
         messages.append({"role": "user", "content": f"[Scheduled] {job.prompt}"})
+        updates.append(f"⏰ cron: {job.prompt[:60]}")
+
     notifs = BG.drain()
     if notifs:
         notif_text = "\n".join(f"[bg:{n['task_id']}] {n['status']}: {n['result']}" for n in notifs)
         messages.append({"role": "user", "content": f"<background-results>\n{notif_text}\n</background-results>"})
+        updates.append(f"📬 bg: {len(notifs)} notification(s)")
+
     COMPACTION.before_llm(messages)
+
+    if updates and thinking:
+        thinking.output = (thinking.output or "") + "\n" + "\n".join(updates)
+        await thinking.update()
 
 
 def _step_icon(name: str) -> str:
@@ -336,7 +473,12 @@ def _step_icon(name: str) -> str:
 def _step_detail(name: str, inputs: dict) -> str:
     """One-line summary of what the tool did."""
     if name in ("read_file", "write_file", "edit_file"):
-        return str(inputs.get("path", ""))
+        p = inputs.get("path", "")
+        s = inputs.get("startLine")
+        e = inputs.get("endLine")
+        if s:
+            return f"{p} L{s}-{e or 'EOF'}"
+        return p
     if name == "bash":
         return str(inputs.get("command", ""))[:60]
     if name == "task":
@@ -352,17 +494,6 @@ def _step_detail(name: str, inputs: dict) -> str:
     if name == "send_message":
         return f"→ {inputs.get('to', '')}"
     return ""
-
-
-def _truncate_output(output: str, max_len: int = 2000) -> str:
-    """Pre-LLM hook: cron injects, bg notifs, compaction."""
-    for job in CRON.consume():
-        messages.append({"role": "user", "content": f"[Scheduled] {job.prompt}"})
-    notifs = BG.drain()
-    if notifs:
-        notif_text = "\n".join(f"[bg:{n['task_id']}] {n['status']}: {n['result']}" for n in notifs)
-        messages.append({"role": "user", "content": f"<background-results>\n{notif_text}\n</background-results>"})
-    COMPACTION.before_llm(messages)
 
 
 def _truncate_output(output: str, max_len: int = 2000) -> str:

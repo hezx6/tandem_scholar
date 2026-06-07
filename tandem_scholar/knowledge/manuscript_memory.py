@@ -110,6 +110,7 @@ class ManuscriptMemory:
 
         lines = text.splitlines()
         result: dict = {
+            "title": "",
             "abstract": "",
             "sections": [],
             "figures": [],
@@ -117,11 +118,20 @@ class ManuscriptMemory:
             "algorithms": [],
         }
 
+        # -- Title --
+        # 匹配 \title{...} 或 \title[短标题]{...}
+        # 使用 (?:[^{}]|\{[^{}]*\})* 支持一层大括号嵌套，防止遇到 \textbf{标题} 时提前闭合
+        title_match = re.search(r"\\title(?:\[[^\]]*\])?\s*\{((?:[^{}]|\{[^{}]*\})*)\}", text, re.DOTALL)
+        if title_match:
+            raw_title = title_match.group(1).strip()
+            # 2. 清除换行符和多余空格，与 abstract 的处理逻辑保持一致
+            result["title"] = " ".join(raw_title.split())
+
         # -- Abstract --
         abstract = _extract_env(text, "abstract")
         if abstract:
             # collapse whitespace for compact storage
-            result["abstract"] = " ".join(abstract.split())[:500]
+            result["abstract"] = " ".join(abstract.split())
 
         # -- Sections --
         section_pattern = re.compile(r"\\(section|subsection|subsubsection)\*?\{(.+?)\}", re.DOTALL)
@@ -222,7 +232,7 @@ class ManuscriptMemory:
             parts.append(f"\n### `{fname}`")
 
             if info.get("abstract"):
-                parts.append(f"\n**Abstract**: {info['abstract'][:300]}")
+                parts.append(f"\n**Abstract**: {info['abstract']}")
 
             secs = info.get("sections", [])
             if secs:

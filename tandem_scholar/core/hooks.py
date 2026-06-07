@@ -22,6 +22,12 @@ def on_tool_call(tool_name: str, inputs: dict) -> None:
     print(f"{_CYAN}  🔧 {tool_name}{_RESET} {short}")
 
 
+def on_model_select(decision) -> None:
+    """Called when the ModelRouter selects a model."""
+    icon = "☁️" if decision.provider == "cloud" else "💻"
+    print(f"{_BOLD}[Router] {icon} [{decision.provider}] {decision.model}{_RESET} " f"({decision.reason}) conf={decision.confidence:.1f}")
+
+
 def on_subagent_start(prompt: str, description: str = "subtask") -> None:
     """Called when a subagent is spawned."""
     short_prompt = prompt[:80].replace("\n", " ") + ("..." if len(prompt) > 80 else "")
@@ -55,6 +61,10 @@ def _format_tool_inputs(name: str, inputs: dict) -> str:
     # File-system tools: only show path
     if name in ("read_file", "write_file", "edit_file", "compile_latex"):
         p = inputs.get("path", inputs.get("filePath", inputs.get("file_path", "")))
+        s = inputs.get("startLine")
+        e = inputs.get("endLine")
+        if s:
+            return f"{p} L{s}-{e or 'EOF'}"
         return str(p) if p else ""
 
     # Search tools: show pattern + path

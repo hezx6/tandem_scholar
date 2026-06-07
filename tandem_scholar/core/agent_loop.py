@@ -17,11 +17,14 @@ only the tools, system prompt, and knowledge differ across domains.
 Derived from: s01_agent_loop.py (learn-claude-code)
 """
 
-from anthropic import Anthropic
+import json
 
-from tandem_scholar.config import ANTHROPIC_BASE_URL, MODEL
+from openai import OpenAI
 
-client = Anthropic(base_url=ANTHROPIC_BASE_URL)
+from tandem_scholar.config import CLOUD_BASE_URL, CLOUD_API_KEY, CLOUD_MODEL
+
+client = OpenAI(base_url=CLOUD_BASE_URL, api_key=CLOUD_API_KEY) if CLOUD_API_KEY else None
+DEFAULT_MODEL = CLOUD_MODEL
 
 
 def run_agent_loop(
@@ -69,39 +72,66 @@ def run_agent_loop(
         if on_before_llm:
             on_before_llm(messages)
 
-        response = client.messages.create(
-            model=MODEL,
-            system=system_prompt,
-            messages=messages,
-            tools=tools,
-            max_tokens=max_tokens,
-        )
+        # Build OpenAI-compatible request
+        openai_kwargs = {
+            "model": DEFAULT_MODEL,
+            "messages": [{"role": "system", "content": system_prompt}] + messages if system_prompt else messages,
+            "max_tokens": max_tokens,
+        }
+        if tools:
+            openai_kwargs["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "parameters": t.get("input_schema", {}),
+                    },
+                }
+                for t in tools
+            ]
 
-        # Append assistant turn (may contain text + tool_use blocks)
-        messages.append({"role": "assistant", "content": response.content})
+        response = client.chat.completions.create(**openai_kwargs)
+        choice = response.choices[0]
 
-        # Done — model responded with text only
-        if response.stop_reason != "tool_use":
+        # Convert OpenAI response to internal content blocks
+        content = []
+        if choice.message.content:
+            content.append({"type": "text", "text": choice.message.content})
+        if choice.message.tool_calls:
+            for tc in choice.message.tool_calls:
+                try:
+                    args = json.loads(tc.function.arguments)
+                except json.JSONDecodeError:
+                    args = {}
+                content.append({"type": "tool_use", "id": tc.id, "name": tc.function.name, "input": args})
+
+        finish_reason = choice.finish_reason
+        stop_reason = "tool_use" if finish_reason == "tool_calls" else ("end_turn" if finish_reason == "stop" else "max_tokens")
+
+        messages.append({"role": "assistant", "content": content})
+
+        if stop_reason != "tool_use":
             return messages
 
         # Execute each tool call and collect results
         results = []
-        for block in response.content:
-            if block.type == "tool_use":
+        for block in content:
+            if block["type"] == "tool_use":
                 if on_tool_exec:
-                    on_tool_exec(block.name, dict(block.input))
-                handler = tool_handlers.get(block.name)
+                    on_tool_exec(block["name"], block["input"])
+                handler = tool_handlers.get(block["name"])
                 if handler is None:
-                    output = f"Unknown tool: {block.name}"
+                    output = f"Unknown tool: {block['name']}"
                 else:
                     try:
-                        output = str(handler(**block.input))
+                        output = str(handler(**block["input"]))
                     except Exception as exc:
-                        output = f"Tool error ({block.name}): {exc}"
+                        output = f"Tool error ({block['name']}): {exc}"
                 results.append(
                     {
                         "type": "tool_result",
-                        "tool_use_id": block.id,
+                        "tool_use_id": block["id"],
                         "content": output,
                     }
                 )

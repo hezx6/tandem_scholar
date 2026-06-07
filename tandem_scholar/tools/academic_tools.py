@@ -150,31 +150,226 @@ def _parse_log(log_path: Path) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Stub handlers — replace with real implementations
+# arXiv API helpers
 # ---------------------------------------------------------------------------
-def search_papers_stub(query: str, source: str = "arxiv", max_results: int = 10) -> str:
-    """STUB — search academic databases for papers."""
-    return f"[STUB] Would search {source} for: {query}\n" f"Max results: {max_results}\n" f"Integrate with arxiv API / Semantic Scholar / PubMed to enable."
+import urllib.request
+import urllib.parse
+import xml.etree.ElementTree as ET
+
+ARXIV_API_BASE = "http://export.arxiv.org/api/query"
 
 
-def fetch_paper_stub(paper_id: str, source: str = "arxiv") -> str:
-    """STUB — fetch paper metadata and abstract."""
-    return f"[STUB] Would fetch paper {paper_id} from {source}\n" f"Integrate with relevant API to enable."
+def _arxiv_search(query: str, max_results: int = 10) -> list[dict]:
+    """Query the arXiv API and return a list of paper dicts."""
+    params = urllib.parse.urlencode(
+        {
+            "search_query": f"all:{query}",
+            "start": 0,
+            "max_results": max_results,
+            "sortBy": "relevance",
+            "sortOrder": "descending",
+        }
+    )
+    url = f"{ARXIV_API_BASE}?{params}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "TandemScholar/1.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8")
+    except Exception as exc:
+        return [{"error": f"arXiv API request failed: {exc}"}]
+
+    ns = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
+    root = ET.fromstring(raw)
+    papers = []
+    for entry in root.findall("atom:entry", ns):
+        arxiv_id = entry.find("atom:id", ns).text.split("/abs/")[-1]
+        title = " ".join((entry.find("atom:title", ns).text or "").split())
+        abstract = " ".join((entry.find("atom:summary", ns).text or "").split())
+        published = entry.find("atom:published", ns).text[:10] if entry.find("atom:published", ns) is not None else ""
+        authors = [a.find("atom:name", ns).text for a in entry.findall("atom:author", ns)]
+        papers.append(
+            {
+                "arxiv_id": arxiv_id,
+                "title": title,
+                "authors": authors,
+                "published": published,
+                "abstract": abstract[:1000],
+            }
+        )
+    return papers
 
 
-def extract_citation_stub(paper_id: str) -> str:
-    """STUB — extract BibTeX citation for a paper."""
-    return f"[STUB] Would extract BibTeX citation for {paper_id}\n" f"Integrate with DOI / arxiv API to enable."
+def _arxiv_fetch(arxiv_id: str) -> dict | None:
+    """Fetch a single paper by arXiv ID."""
+    # Strip URL prefix if present
+    arxiv_id = arxiv_id.replace("https://arxiv.org/abs/", "").replace("http://arxiv.org/abs/", "")
+    params = urllib.parse.urlencode({"id_list": arxiv_id})
+    url = f"{ARXIV_API_BASE}?{params}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "TandemScholar/1.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8")
+    except Exception:
+        return None
+    ns = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
+    root = ET.fromstring(raw)
+    entry = root.find("atom:entry", ns)
+    if entry is None:
+        return None
+    title = " ".join((entry.find("atom:title", ns).text or "").split())
+    abstract = " ".join((entry.find("atom:summary", ns).text or "").split())
+    published = entry.find("atom:published", ns).text[:10] if entry.find("atom:published", ns) is not None else ""
+    authors = [a.find("atom:name", ns).text for a in entry.findall("atom:author", ns)]
+    return {"arxiv_id": arxiv_id, "title": title, "authors": authors, "published": published, "abstract": abstract}
+
+
+# ---------------------------------------------------------------------------
+# Real handlers (replacing STUBs)
+# ---------------------------------------------------------------------------
+def search_papers_real(query: str, source: str = "arxiv", max_results: int = 10) -> str:
+    """Search academic databases for papers. Supports arxiv (real), others return guidance."""
+    if source != "arxiv":
+        return f"Search for '{query}' on {source}: arXiv is the only backend currently supported. Install additional APIs for Semantic Scholar / PubMed."
+    max_results = min(max_results, 20)
+    papers = _arxiv_search(query, max_results)
+    if not papers:
+        return f"No results found on arXiv for: {query}"
+    if "error" in papers[0]:
+        return papers[0]["error"]
+    lines = [f"📚 arXiv search results for: {query} ({len(papers)} found)", ""]
+    for i, p in enumerate(papers, 1):
+        authors_short = ", ".join(p["authors"][:3])
+        if len(p["authors"]) > 3:
+            authors_short += " et al."
+        lines.append(f"[{i}] {p['title']}")
+        lines.append(f"    arxiv:{p['arxiv_id']} | {p['published']} | {authors_short}")
+        lines.append(f"    {p['abstract'][:300]}..." if len(p.get("abstract", "")) > 300 else f"    {p['abstract']}")
+        lines.append("")
+    return "\n".join(lines)[:MAX_TOOL_OUTPUT]
+
+
+def fetch_paper_real(paper_id: str, source: str = "arxiv") -> str:
+    """Fetch paper metadata and abstract from arXiv."""
+    if source != "arxiv":
+        return f"Fetching from {source} is not yet supported. Only arXiv is available."
+    paper = _arxiv_fetch(paper_id)
+    if paper is None:
+        return f"Paper not found on arXiv: {paper_id}"
+    authors = ", ".join(paper["authors"])
+    return (
+        f"📄 {paper['title']}\n"
+        f"   arXiv ID: {paper['arxiv_id']}\n"
+        f"   Published: {paper['published']}\n"
+        f"   Authors: {authors}\n"
+        f"   URL: https://arxiv.org/abs/{paper['arxiv_id']}\n"
+        f"\n--- Abstract ---\n{paper['abstract']}"
+    )[:MAX_TOOL_OUTPUT]
+
+
+def extract_citation_real(paper_id: str) -> str:
+    """Extract BibTeX citation for a paper by arXiv ID."""
+    paper = _arxiv_fetch(paper_id)
+    if paper is None:
+        return f"Paper not found on arXiv: {paper_id}"
+    first_author_last = paper["authors"][0].split()[-1] if paper["authors"] else "Unknown"
+    year = paper["published"][:4]
+    cite_key = f"{first_author_last}{year}_{paper['arxiv_id'].replace('.', '')}"
+    authors_bib = " and ".join(paper["authors"])
+    bibtex = (
+        f"@article{{{cite_key},\n"
+        f"  author = {{{authors_bib}}},\n"
+        f"  title = {{{{{paper['title']}}}}},\n"
+        f"  journal = {{arXiv preprint}},\n"
+        f"  year = {{{year}}},\n"
+        f"  eprint = {{{paper['arxiv_id']}}},\n"
+        f"  archivePrefix = {{arXiv}},\n"
+        f"}}"
+    )
+    return bibtex
 
 
 def check_grammar_stub(text: str) -> str:
-    """STUB — check grammar and writing style."""
-    return f"[STUB] Would check grammar for text ({len(text)} chars)\n" f"Integrate with LanguageTool / Grammarly API to enable."
+    """Check grammar and writing style. Requires LanguageTool (pip install language-tool-python)."""
+    try:
+        import language_tool_python
+
+        tool = language_tool_python.LanguageTool("en-US")
+        matches = tool.check(text)
+        if not matches:
+            return "✅ No grammar issues found."
+        lines = [f"📝 Found {len(matches)} issue(s):", ""]
+        for m in matches[:15]:
+            ctx = m.context[:80]
+            lines.append(f"  - {m.message}")
+            lines.append(f"    Context: ...{ctx}...")
+            if m.replacements:
+                lines.append(f"    Suggestions: {', '.join(m.replacements[:3])}")
+            lines.append("")
+        return "\n".join(lines)[:MAX_TOOL_OUTPUT]
+    except ImportError:
+        return f"[STUB] LanguageTool not installed. To enable grammar checking:\n" f"  pip install language-tool-python\n" f"Text length: {len(text)} chars"
 
 
-def manage_bib_stub(action: str, bib_file: str = "references.bib", entry: str = "") -> str:
-    """STUB — manage .bib bibliography file."""
-    return f"[STUB] Would {action} on {bib_file}\n" f"Implement bib-file parsing and deduplication."
+def manage_bib_real(action: str, bib_file: str = "references.bib", entry: str = "") -> str:
+    """Manage a .bib bibliography file: add, remove, list, or deduplicate entries."""
+    bib_path = (WORKDIR / bib_file).resolve()
+    if not bib_path.is_relative_to(WORKDIR):
+        return f"Error: path escapes workspace: {bib_file}"
+
+    if action == "list":
+        if not bib_path.exists():
+            return f"Bib file not found: {bib_file}"
+        text = bib_path.read_text()
+        keys = re.findall(r"@\w+\{([^,]+),", text)
+        if not keys:
+            return "No entries found."
+        return f"📚 {bib_file}: {len(keys)} entries\n" + "\n".join(f"  - {k}" for k in keys)
+
+    if action == "add":
+        if not entry.strip():
+            return "Error: 'entry' is required for 'add' action."
+        if not bib_path.exists():
+            bib_path.write_text(entry.strip() + "\n")
+            return f"Created {bib_file} with 1 entry."
+        existing = bib_path.read_text()
+        if entry.strip() in existing:
+            return f"Entry already exists in {bib_file}."
+        bib_path.write_text(existing.rstrip() + "\n\n" + entry.strip() + "\n")
+        return f"Added entry to {bib_file}."
+
+    if action == "remove":
+        if not entry.strip():
+            return "Error: 'entry' (citation key) is required for 'remove' action."
+        if not bib_path.exists():
+            return f"Bib file not found: {bib_file}"
+        text = bib_path.read_text()
+        pattern = re.compile(rf"@\w+\{{\s*{re.escape(entry)}\s*,.+?(?=@\w+\{{|\Z)", re.DOTALL)
+        new_text = pattern.sub("", text, count=1)
+        new_text = re.sub(r"\n{3,}", "\n\n", new_text).strip() + "\n"
+        bib_path.write_text(new_text)
+        return f"Removed entry '{entry}' from {bib_file}."
+
+    if action == "deduplicate":
+        if not bib_path.exists():
+            return f"Bib file not found: {bib_file}"
+        text = bib_path.read_text()
+        entries = re.findall(r"(@\w+\{[^@]+)", text, re.DOTALL)
+        seen_keys = set()
+        unique = []
+        removed = 0
+        for e in entries:
+            key_match = re.match(r"@\w+\{([^,]+),", e)
+            if key_match:
+                key = key_match.group(1)
+                if key in seen_keys:
+                    removed += 1
+                    continue
+                seen_keys.add(key)
+            unique.append(e.strip())
+        bib_path.write_text("\n\n".join(unique) + "\n")
+        return f"Deduplicated {bib_file}: removed {removed} duplicate(s), {len(unique)} unique entries."
+
+    return f"Error: Unknown action '{action}'. Valid: add, remove, list, deduplicate."
 
 
 # ---------------------------------------------------------------------------
@@ -203,7 +398,7 @@ def create_academic_tools() -> ToolRegistry:
             },
             "required": ["query"],
         },
-        handler=search_papers_stub,
+        handler=search_papers_real,
     )
 
     registry.register(
@@ -217,7 +412,7 @@ def create_academic_tools() -> ToolRegistry:
             },
             "required": ["paper_id"],
         },
-        handler=fetch_paper_stub,
+        handler=fetch_paper_real,
     )
 
     registry.register(
@@ -230,7 +425,7 @@ def create_academic_tools() -> ToolRegistry:
             },
             "required": ["paper_id"],
         },
-        handler=extract_citation_stub,
+        handler=extract_citation_real,
     )
 
     registry.register(
@@ -249,7 +444,7 @@ def create_academic_tools() -> ToolRegistry:
 
     registry.register(
         name="check_grammar",
-        description="Check text for grammar, style, and clarity issues.",
+        description="Check text for grammar, style, and clarity issues. Requires language-tool-python (auto-detects).",
         parameters={
             "type": "object",
             "properties": {
@@ -262,7 +457,7 @@ def create_academic_tools() -> ToolRegistry:
 
     registry.register(
         name="manage_bibliography",
-        description="Add, remove, or deduplicate entries in a .bib file.",
+        description="Add, remove, list, or deduplicate entries in a .bib file.",
         parameters={
             "type": "object",
             "properties": {
@@ -272,11 +467,11 @@ def create_academic_tools() -> ToolRegistry:
                     "description": "Action to perform",
                 },
                 "bib_file": {"type": "string", "description": "Path to .bib file"},
-                "entry": {"type": "string", "description": "BibTeX entry string (for add action)"},
+                "entry": {"type": "string", "description": "BibTeX entry string (for add) or citation key (for remove)"},
             },
             "required": ["action"],
         },
-        handler=manage_bib_stub,
+        handler=manage_bib_real,
     )
 
     return registry

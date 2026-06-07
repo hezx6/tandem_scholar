@@ -49,12 +49,24 @@ def run_bash(command: str) -> str:
         return "Error: Timeout (120s)"
 
 
-def run_read(path: str, limit: int | None = None) -> str:
+def run_read(path: str, limit: int | None = None, startLine: int | None = None, endLine: int | None = None) -> str:
     try:
-        lines = _safe_path(path).read_text().splitlines()
-        if limit and limit < len(lines):
-            lines = lines[:limit] + [f"... ({len(lines) - limit} more lines)"]
-        return "\n".join(lines)[:MAX_TOOL_OUTPUT]
+        all_lines = _safe_path(path).read_text().splitlines()
+
+        # Line range takes priority
+        if startLine is not None:
+            # Convert to 0-based index
+            s = max(0, startLine - 1)
+            e = min(len(all_lines), endLine) if endLine is not None else len(all_lines)
+            lines = all_lines[s:e]
+            if endLine and endLine > len(all_lines):
+                lines.append(f"[warn: file has {len(all_lines)} lines, requested up to {endLine}]")
+            return "\n".join(lines)[:MAX_TOOL_OUTPUT]
+
+        # Fallback to limit-based truncation
+        if limit and limit < len(all_lines):
+            all_lines = all_lines[:limit] + [f"... ({len(all_lines) - limit} more lines)"]
+        return "\n".join(all_lines)[:MAX_TOOL_OUTPUT]
     except Exception as exc:
         return f"Error: {exc}"
 
@@ -119,12 +131,14 @@ def create_base_tools(todo: TodoManager | None = None) -> ToolRegistry:
 
     registry.register(
         name="read_file",
-        description="Read file contents from the workspace.",
+        description="Read file contents from the workspace. Use startLine/endLine to read specific line ranges (supports targeted editing).",
         parameters={
             "type": "object",
             "properties": {
-                "path": {"type": "string"},
-                "limit": {"type": "integer"},
+                "path": {"type": "string", "description": "Path to the file"},
+                "startLine": {"type": "integer", "description": "First line to read (1-based, inclusive)"},
+                "endLine": {"type": "integer", "description": "Last line to read (1-based, exclusive). Defaults to end of file"},
+                "limit": {"type": "integer", "description": "Max lines to read (only used when startLine is not set)"},
             },
             "required": ["path"],
         },
