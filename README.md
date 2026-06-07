@@ -290,7 +290,6 @@ This will:
 - [x] Bibliography management (.bib CRUD + deduplication)
 - [x] Orchestration Skills (draft-lit-review, find-research-gap)
 - [ ] Journal-specific style guide skills
-- [ ] Peer review response mode
 - [ ] Semantic Scholar / PubMed API integration
 - [ ] Full-text PDF ingestion pipeline (auto-MinerU)
 
