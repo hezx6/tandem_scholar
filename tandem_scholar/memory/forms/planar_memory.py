@@ -1,115 +1,70 @@
 """
-KG Memory Manager — Neo4j + ChromaDB dual-track semantic memory.
+planar_memory.py — 图谱存储（实体关系 + 引用图）
 
-This is the BOTTOM LAYER of the GraphRAG architecture. It encapsulates
-ALL Cypher queries and vector retrievals — the Agent NEVER writes raw
-Cypher. Tools in tools/kg_tools.py call these methods with natural-
-language parameters.
+独立的 Neo4j 图谱层。提供：
+  - 学术实体检索（方法、数据集、指标、任务）
+  - 实体间关系探索
+  - 论文局部子图
+  - 论文引用图（新增）
 
-Architecture:
-  ┌──────────────────────────────────────────────┐
-  │  Skills (orchestration)                       │
-  │  └─ Tools (atomic capability)                 │
-  │     └─ KGMemoryManager (this module)          │
-  │        ├─ Neo4j   → graph navigation          │
-  │        └─ ChromaDB → text lookback            │
-  └──────────────────────────────────────────────┘
-
-Safety:
-  - All queries use parameterized Cypher (injection-proof)
-  - Hard limits on hops (KG_MAX_HOPS) and nodes (KG_MAX_NODES)
-  - Lazy connection (doesn't fail on import, only on first query)
+不负责：
+  - 向量检索（见 flat_memory.py）
+  - 知识抽取（见 dynamics/formation.py）
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from neo4j import GraphDatabase
+
 from tandem_scholar.config import (
-    CHROMA_COLLECTION,
-    CHROMA_DB_DIR,
-    EMBEDDING_MODEL_NAME,
     KG_MAX_HOPS,
     KG_MAX_NODES,
-    KG_MAX_CHUNKS,
     NEO4J_PASSWORD,
     NEO4J_URI,
     NEO4J_USER,
 )
 
 
-class KGMemoryManager:
+class GraphStore:
     """
-    Neo4j + ChromaDB semantic memory for the agent.
+    Neo4j 图谱存储，用于学术实体与关系的结构化查询。
 
     Usage::
 
-        kg = KGMemoryManager()
-        kg.connect()                          # establish connections
-        summary = kg.schema_summary()         # for system prompt
-        results = kg.search_entity("LoRA")    # entity lookup
-        subgraph = kg.explore_relation(...)   # path exploration
-        chunks = kg.retrieve_chunks([...])    # vector lookback
+        gs = GraphStore()
+        gs.connect()
+        gs.schema_summary()          # 注入 system prompt
+        gs.search_entity("LoRA")     # 实体寻址
+        gs.explore_relation("A","B") # 关系推理
+        gs.get_paper_subgraph("p1")  # 单篇综述
     """
 
     def __init__(self) -> None:
-        self._neo4j_driver = None
-        self._chroma_client = None
-        self._chroma_collection = None
-        self._embedding_model = None
+        self._driver = None
         self._connected = False
 
     # ------------------------------------------------------------------
-    # Connection management (lazy)
+    # Connection
     # ------------------------------------------------------------------
     def connect(self) -> str:
-        """Establish connections to Neo4j and ChromaDB. Idempotent."""
+        """建立 Neo4j 连接。幂等。"""
         if self._connected:
-            return "KG Memory: already connected."
+            return "GraphStore: already connected."
 
-        msgs: list[str] = []
-
-        # -- Neo4j --
-        try:
-            from neo4j import GraphDatabase
-
-            self._neo4j_driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
-            self._neo4j_driver.verify_connectivity()
-            msgs.append(f"Neo4j connected ({NEO4J_URI})")
-        except Exception as exc:
-            msgs.append(f"Neo4j unavailable: {exc}")
-
-        # -- ChromaDB --
-        try:
-            import chromadb
-
-            self._chroma_client = chromadb.PersistentClient(path=str(CHROMA_DB_DIR))
-            self._chroma_collection = self._chroma_client.get_or_create_collection(
-                name=CHROMA_COLLECTION,
-                metadata={"hnsw:space": "cosine"},
-            )
-            msgs.append(f"ChromaDB connected ({CHROMA_DB_DIR})")
-        except Exception as exc:
-            msgs.append(f"ChromaDB unavailable: {exc}")
-
-        # -- Embedding model (for RetrieveChunks) --
-        try:
-            from sentence_transformers import SentenceTransformer
-
-            self._embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME)
-            msgs.append("Embedding model loaded")
-        except Exception as exc:
-            msgs.append(f"Embedding model unavailable: {exc}")
-
+        self._driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
+        self._driver.verify_connectivity()
         self._connected = True
-        return "KG Memory: " + " | ".join(msgs)
+        return f"GraphStore: connected ({NEO4J_URI})"
 
+    @property
     def is_connected(self) -> bool:
-        return self._connected and self._neo4j_driver is not None
+        return self._connected and self._driver is not None
 
     def close(self) -> None:
-        if self._neo4j_driver:
-            self._neo4j_driver.close()
+        if self._driver:
+            self._driver.close()
         self._connected = False
 
     # ------------------------------------------------------------------
@@ -117,27 +72,23 @@ class KGMemoryManager:
     # ------------------------------------------------------------------
     def schema_summary(self) -> str:
         """
-        Return a compact schema overview for the system prompt.
-        Lets the agent know what entities and papers are in the KG,
-        so it can decide WHEN to use graph tools.
+        返回图谱 schema 摘要，注入 system prompt。
+        让 Agent 了解有哪些实体和论文可用。
         """
-        if not self.is_connected():
+        if not self.is_connected:
             return "(Knowledge Graph unavailable — run connect first)"
 
         try:
-            with self._neo4j_driver.session() as session:
-                # Count per label
+            with self._driver.session() as session:
                 labels = ("Method", "Dataset", "Metric", "Task")
-                counts = {}
+                counts: dict[str, int] = {}
                 for label in labels:
                     r = session.run(f"MATCH (e:{label}) RETURN count(e) AS c")
                     counts[label] = r.single()["c"]
 
-                # Paper count
                 r = session.run("MATCH (p:Paper) RETURN count(p) AS c")
                 paper_count = r.single()["c"]
 
-                # Sample entities
                 sample_lines: list[str] = []
                 for label in labels:
                     if counts[label] > 0:
@@ -154,19 +105,18 @@ class KGMemoryManager:
                     *sample_lines,
                     "",
                     "### Available GraphRAG Tools",
-                    "  - search_entity: Look up a Method/Dataset/Metric/Task" " (get definition + related papers, NO text RAG)",
-                    "  - explore_relation: Explore relationships between two entities" " (get subgraph structure, NO text RAG)",
-                    "  - get_paper_subgraph: Get a paper's local KG structure" " (methods, datasets, results)",
-                    "  - retrieve_chunks: **Only when you need exact quotes/data**" " — searches ChromaDB filtered by paper IDs from KG",
+                    "  - search_entity: Look up a Method/Dataset/Metric/Task",
+                    "  - explore_relation: Explore relationships between two entities",
+                    "  - get_paper_subgraph: Get a paper's local KG structure",
+                    "  - retrieve_chunks: Search ChromaDB filtered by paper IDs",
                 ]
                 return "\n".join(lines)
         except Exception as exc:
             return f"(KG Memory error: {exc})"
 
     # ------------------------------------------------------------------
-    # Core query methods (called by Tools, NOT directly by Agent)
+    # 实体检索
     # ------------------------------------------------------------------
-
     def search_entity(
         self,
         entity_name: str,
@@ -174,18 +124,16 @@ class KGMemoryManager:
         top_k: int = 5,
     ) -> dict[str, Any]:
         """
-        Search for an entity by name. Returns definition + related papers.
+        按名称搜索学术实体。返回定义 + 关联论文 + 关系。
 
-        Used by: SearchEntity tool (intent: 实体寻址)
-        No vector RAG triggered.
+        Used by: search_entity tool
         """
-        if not self.is_connected():
+        if not self.is_connected:
             return {"error": "KG not connected"}
 
         top_k = min(top_k, KG_MAX_NODES)
         try:
-            with self._neo4j_driver.session() as session:
-                # Match entity by name (fuzzy via CONTAINS)
+            with self._driver.session() as session:
                 label_filter = f":{entity_type}" if entity_type else ""
                 query = f"""
                 MATCH (e{label_filter})
@@ -217,6 +165,9 @@ class KGMemoryManager:
         except Exception as exc:
             return {"error": str(exc)}
 
+    # ------------------------------------------------------------------
+    # 关系探索
+    # ------------------------------------------------------------------
     def explore_relation(
         self,
         source: str,
@@ -224,17 +175,15 @@ class KGMemoryManager:
         relation_type: str | None = None,
     ) -> dict[str, Any]:
         """
-        Explore relationship paths between two entities (1-2 hops).
+        探索两个实体间的关系路径（1-2 跳）。
 
-        Used by: ExploreRelation tool (intent: 关系推理/对比)
-        No vector RAG triggered.
+        Used by: explore_relation tool
         """
-        if not self.is_connected():
+        if not self.is_connected:
             return {"error": "KG not connected"}
 
         try:
-            with self._neo4j_driver.session() as session:
-                # Find all paths between source and target (max 2 hops)
+            with self._driver.session() as session:
                 rel_filter = f":{relation_type}" if relation_type else ""
                 query = f"""
                 MATCH path = (s {{name: $source}})-[r:RELATES_TO{rel_filter}*1..{KG_MAX_HOPS}]-(t {{name: $target}})
@@ -266,25 +215,26 @@ class KGMemoryManager:
                 if not paths:
                     return {
                         "paths": [],
-                        "hint": f"No direct path found between '{source}' and '{target}'. Try search_entity on each individually.",
+                        "hint": (f"No direct path found between '{source}' and '{target}'. " "Try search_entity on each individually."),
                     }
                 return {"paths": paths, "source": source, "target": target}
         except Exception as exc:
             return {"error": str(exc)}
 
+    # ------------------------------------------------------------------
+    # 论文子图
+    # ------------------------------------------------------------------
     def get_paper_subgraph(self, paper_id: str) -> dict[str, Any]:
         """
-        Get the local KG structure centered on a paper.
+        获取以某篇论文为中心的局部图谱结构。
 
-        Used by: GetPaperSubGraph tool (intent: 单篇综述)
-        No vector RAG triggered.
+        Used by: get_paper_subgraph tool
         """
-        if not self.is_connected():
+        if not self.is_connected:
             return {"error": "KG not connected"}
 
         try:
-            with self._neo4j_driver.session() as session:
-                # Find entities connected to this paper
+            with self._driver.session() as session:
                 query = """
                 MATCH (p:Paper {id: $paper_id})
                 OPTIONAL MATCH (p)-[:RELATES_TO]->(e)
@@ -306,11 +256,14 @@ class KGMemoryManager:
                 """
                 rec = session.run(query, paper_id=paper_id).single()
                 if rec is None:
-                    return {"paper_id": paper_id, "connections": [], "hint": "Paper not found in KG. Has it been indexed?"}
+                    return {
+                        "paper_id": paper_id,
+                        "connections": [],
+                        "hint": "Paper not found in KG. Has it been indexed?",
+                    }
 
                 connections = [c for c in (rec["connections"] or []) if c["entity"] is not None]
-                # Deduplicate
-                seen = set()
+                seen: set[tuple] = set()
                 unique = []
                 for c in connections:
                     key = (c["entity"], c["relation"]["target"], c["relation"]["type"])
@@ -326,66 +279,15 @@ class KGMemoryManager:
         except Exception as exc:
             return {"error": str(exc)}
 
-    def retrieve_chunks(
-        self,
-        paper_ids: list[str],
-        query: str,
-        top_k: int = 3,
-    ) -> dict[str, Any]:
-        """
-        Vector RAG — ONLY called when agent needs exact quotes/data.
-        Filters ChromaDB by paper_ids (from KG) then vector-searches.
-
-        Used by: RetrieveChunksBySubGraph tool (intent: 深度论证)
-        THIS IS THE TOKEN-HEAVY OPERATION. Use sparingly.
-        """
-        if not self._chroma_collection:
-            return {"error": "ChromaDB not connected"}
-        if not self._embedding_model:
-            return {"error": "Embedding model not loaded"}
-
-        top_k = min(top_k, KG_MAX_CHUNKS)
-
-        try:
-            # Encode query
-            embeddings = self._embedding_model.encode(
-                ["passage: " + query],
-                batch_size=1,
-                normalize_embeddings=True,
-            ).tolist()
-
-            # Retrieve from ChromaDB filtered by paper_ids
-            results = self._chroma_collection.query(
-                query_embeddings=embeddings,
-                n_results=top_k * 2,  # oversample, then deduplicate
-                where={"paper_id": {"$in": paper_ids}},
-                include=["documents", "metadatas", "distances"],
-            )
-
-            if not results["ids"] or not results["ids"][0]:
-                return {"chunks": [], "hint": f"No matching chunks found for query in papers: {paper_ids}"}
-
-            chunks = []
-            for i in range(min(top_k, len(results["ids"][0]))):
-                chunks.append(
-                    {
-                        "chunk_id": results["ids"][0][i],
-                        "paper_id": results["metadatas"][0][i].get("paper_id", "?"),
-                        "text": results["documents"][0][i][:2000],
-                        "score": round(1 - results["distances"][0][i], 4),  # cosine → similarity
-                    }
-                )
-
-            return {"chunks": chunks, "query": query, "source_papers": paper_ids}
-        except Exception as exc:
-            return {"error": str(exc)}
-
+    # ------------------------------------------------------------------
+    # 统计
+    # ------------------------------------------------------------------
     def get_stats(self) -> dict[str, Any]:
-        """Quick stats for the agent to know what's available."""
-        if not self.is_connected():
+        """返回图谱统计信息。"""
+        if not self.is_connected:
             return {"error": "KG not connected"}
         try:
-            with self._neo4j_driver.session() as session:
+            with self._driver.session() as session:
                 r = session.run("MATCH (p:Paper) RETURN count(p) AS c")
                 paper_count = r.single()["c"]
                 r = session.run("MATCH ()-[r:RELATES_TO]->() RETURN count(r) AS c")
@@ -397,8 +299,128 @@ class KGMemoryManager:
                     entity_counts[label] = r.single()["c"]
                 return {
                     "papers": paper_count,
-                    "relations": rel_count,
+                    "relationships": rel_count,
                     "entities": entity_counts,
                 }
+        except Exception as exc:
+            return {"error": str(exc)}
+
+
+class CitationGraph:
+    """
+    论文引用图 — 论文之间的引用关系。
+
+    这是 planar_memory 的新增能力：不同于 GraphStore 的实体-关系图，
+    CitationGraph 专注于 paper → cites → paper 的引用拓扑。
+
+    Usage::
+
+        cg = CitationGraph(graph_store)
+        cg.get_cited_by("paper_id")    # 哪些论文引用了这篇
+        cg.get_citations("paper_id")   # 这篇论文引用了哪些
+        cg.find_related_work("paper_id")  # 共引/耦合分析
+    """
+
+    def __init__(self, graph_store: GraphStore) -> None:
+        self._gs = graph_store
+
+    @property
+    def is_connected(self) -> bool:
+        return self._gs.is_connected
+
+    def ensure_cites_relation(self) -> str:
+        """确保 Neo4j 中存在 CITES 关系类型（幂等创建索引）。"""
+        if not self.is_connected:
+            return "CitationGraph: GraphStore not connected"
+        try:
+            with self._gs._driver.session() as session:
+                # 创建索引（如果不存在）
+                session.run("CREATE INDEX IF NOT EXISTS FOR (p:Paper) ON (p.id)")
+            return "CitationGraph: CITES index ready."
+        except Exception as exc:
+            return f"CitationGraph ensure error: {exc}"
+
+    def add_citation(self, source_id: str, target_id: str, context: str = "") -> str:
+        """添加一条引用关系。"""
+        if not self.is_connected:
+            return "CitationGraph: not connected"
+        try:
+            with self._gs._driver.session() as session:
+                session.run(
+                    """
+                    MERGE (s:Paper {id: $source})
+                    MERGE (t:Paper {id: $target})
+                    MERGE (s)-[r:CITES]->(t)
+                    SET r.context = $context
+                    """,
+                    source=source_id,
+                    target=target_id,
+                    context=context,
+                )
+            return f"CitationGraph: {source_id} → CITES → {target_id}"
+        except Exception as exc:
+            return f"CitationGraph add_citation error: {exc}"
+
+    def get_cited_by(self, paper_id: str, limit: int = 10) -> dict[str, Any]:
+        """获取引用了该论文的其他论文。"""
+        if not self.is_connected:
+            return {"error": "not connected"}
+        try:
+            with self._gs._driver.session() as session:
+                query = """
+                MATCH (citing:Paper)-[:CITES]->(cited:Paper {id: $paper_id})
+                RETURN citing.id AS id
+                LIMIT $limit
+                """
+                results = [rec["id"] for rec in session.run(query, paper_id=paper_id, limit=limit)]
+                return {"paper_id": paper_id, "cited_by": results, "count": len(results)}
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def get_citations(self, paper_id: str, limit: int = 10) -> dict[str, Any]:
+        """获取该论文引用了哪些其他论文。"""
+        if not self.is_connected:
+            return {"error": "not connected"}
+        try:
+            with self._gs._driver.session() as session:
+                query = """
+                MATCH (source:Paper {id: $paper_id})-[:CITES]->(target:Paper)
+                RETURN target.id AS id
+                LIMIT $limit
+                """
+                results = [rec["id"] for rec in session.run(query, paper_id=paper_id, limit=limit)]
+                return {"paper_id": paper_id, "citations": results, "count": len(results)}
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def find_related_work(self, paper_id: str, method: str = "cocitation", limit: int = 10) -> dict[str, Any]:
+        """
+        寻找 Related Work：基于共引或文献耦合。
+
+        method='cocitation': 与 paper_id 被同一篇论文引用的其他论文
+        method='bibliographic_coupling': 与 paper_id 引用相同论文的其他论文
+        """
+        if not self.is_connected:
+            return {"error": "not connected"}
+        try:
+            with self._gs._driver.session() as session:
+                if method == "cocitation":
+                    query = """
+                    MATCH (p1:Paper {id: $paper_id})<-[:CITES]-(citing:Paper)-[:CITES]->(p2:Paper)
+                    WHERE p2.id <> $paper_id
+                    RETURN p2.id AS id, count(citing) AS shared
+                    ORDER BY shared DESC
+                    LIMIT $limit
+                    """
+                else:
+                    query = """
+                    MATCH (p1:Paper {id: $paper_id})-[:CITES]->(cited:Paper)<-[:CITES]-(p2:Paper)
+                    WHERE p2.id <> $paper_id
+                    RETURN p2.id AS id, count(cited) AS shared
+                    ORDER BY shared DESC
+                    LIMIT $limit
+                    """
+                results = [{"paper_id": rec["id"], "shared_refs": rec["shared"]} for rec in session.run(query, paper_id=paper_id, limit=limit)]
+                return {"paper_id": paper_id, "method": method, "related": results}
         except Exception as exc:
             return {"error": str(exc)}

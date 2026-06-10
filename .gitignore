@@ -55,6 +55,9 @@ paper_kg/Models/
 # ── Manuscript build output ──
 manuscript/build/
 
+# ── Logs ──
+logs/
+
 # ── OS ──
 .DS_Store
 Thumbs.db

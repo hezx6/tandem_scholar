@@ -110,4 +110,4 @@ Combine skeleton + evidence into the final section. Ensure:
 
 ## Citation Format
 Use `\citep{key}` for parenthetical and `\citet{key}` for inline citations.
-Extract BibTeX keys with `extract_citation` or `manage_bibliography list`.
+Extract BibTeX keys with `get_paper` (format="bibtex") or `manage_bibliography list`.

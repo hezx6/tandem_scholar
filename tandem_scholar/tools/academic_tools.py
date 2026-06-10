@@ -90,7 +90,7 @@ def compile_latex(main_file: str, output_dir: str = "") -> str:
 
 
 def _summarize_step(label: str, result: subprocess.CompletedProcess) -> str:
-    """One-line summary of a compilation step."""
+    """One-line summary of a compilation step with better error extraction."""
     out = (result.stdout + result.stderr).strip()
     if result.returncode == 0:
         # Extract "Output written on ..." line
@@ -99,10 +99,19 @@ def _summarize_step(label: str, result: subprocess.CompletedProcess) -> str:
             return f"  ✅ {label}: {m.group(0)}"
         return f"  ✅ {label}: OK"
     else:
-        # Extract first error line
-        errors = [l for l in out.splitlines() if l.startswith("!")]
-        first = errors[0][:100] if errors else f"exit code {result.returncode}"
-        return f"  ❌ {label}: {first}"
+        # Try multiple error patterns
+        # Pattern 1: Classic LaTeX error with "!"
+        bang_errors = [l.strip() for l in out.splitlines() if l.startswith("!")]
+        if bang_errors:
+            return f"  ❌ {label}: {bang_errors[0][:150]}"
+        # Pattern 2: "Error:" lines (package errors)
+        err_lines = [l.strip() for l in out.splitlines() if "error:" in l.lower() or "fatal" in l.lower()]
+        if err_lines:
+            return f"  ❌ {label}: {err_lines[0][:150]}"
+        # Pattern 3: Fallback — show last meaningful line
+        nonempty = [l.strip() for l in out.splitlines() if l.strip()]
+        last = nonempty[-1][:150] if nonempty else f"exit code {result.returncode}"
+        return f"  ❌ {label}: {last}"
 
 
 def _parse_log(log_path: Path) -> str:
@@ -159,6 +168,19 @@ import xml.etree.ElementTree as ET
 ARXIV_API_BASE = "http://export.arxiv.org/api/query"
 
 
+def _normalize_arxiv_id(arxiv_id: str) -> str:
+    """Strip URL prefixes, .pdf suffix, and whitespace from an arXiv ID.
+
+    Accepts: "2305.14135", "2305.14135v3",
+             "https://arxiv.org/abs/2305.14135",
+             "https://arxiv.org/pdf/2305.14135.pdf"
+    Returns: clean ID string (e.g. "2305.14135").
+    """
+    for prefix in ("https://arxiv.org/abs/", "http://arxiv.org/abs/", "https://arxiv.org/pdf/", "http://arxiv.org/pdf/"):
+        arxiv_id = arxiv_id.replace(prefix, "")
+    return arxiv_id.replace(".pdf", "").strip()
+
+
 def _arxiv_search(query: str, max_results: int = 10) -> list[dict]:
     """Query the arXiv API and return a list of paper dicts."""
     params = urllib.parse.urlencode(
@@ -201,8 +223,9 @@ def _arxiv_search(query: str, max_results: int = 10) -> list[dict]:
 
 def _arxiv_fetch(arxiv_id: str) -> dict | None:
     """Fetch a single paper by arXiv ID."""
-    # Strip URL prefix if present
-    arxiv_id = arxiv_id.replace("https://arxiv.org/abs/", "").replace("http://arxiv.org/abs/", "")
+    arxiv_id = _normalize_arxiv_id(arxiv_id)
+    if not arxiv_id:
+        return None
     params = urllib.parse.urlencode({"id_list": arxiv_id})
     url = f"{ARXIV_API_BASE}?{params}"
     try:
@@ -248,13 +271,45 @@ def search_papers_real(query: str, source: str = "arxiv", max_results: int = 10)
     return "\n".join(lines)[:MAX_TOOL_OUTPUT]
 
 
-def fetch_paper_real(paper_id: str, source: str = "arxiv") -> str:
-    """Fetch paper metadata and abstract from arXiv."""
+def get_paper_real(paper_id: str, format: str = "metadata", source: str = "arxiv") -> str:
+    """Get paper information from arXiv.
+
+    Parameters
+    ----------
+    paper_id : str
+        arXiv ID (e.g. '2305.14135'). Accepts full URLs.
+    format : str
+        Output format: 'metadata' (default), 'bibtex', or 'abstract'.
+    source : str
+        Data source (only 'arxiv' supported currently).
+    """
     if source != "arxiv":
         return f"Fetching from {source} is not yet supported. Only arXiv is available."
+
     paper = _arxiv_fetch(paper_id)
     if paper is None:
         return f"Paper not found on arXiv: {paper_id}"
+
+    if format == "bibtex":
+        first_author_last = paper["authors"][0].split()[-1] if paper["authors"] else "Unknown"
+        year = paper["published"][:4]
+        cite_key = f"{first_author_last}{year}_{paper['arxiv_id'].replace('.', '')}"
+        authors_bib = " and ".join(paper["authors"])
+        return (
+            f"@article{{{cite_key},\n"
+            f"  author = {{{authors_bib}}},\n"
+            f"  title = {{{{{paper['title']}}}}},\n"
+            f"  journal = {{arXiv preprint}},\n"
+            f"  year = {{{year}}},\n"
+            f"  eprint = {{{paper['arxiv_id']}}},\n"
+            f"  archivePrefix = {{arXiv}},\n"
+            f"}}"
+        )
+
+    if format == "abstract":
+        return paper["abstract"]
+
+    # Default: full metadata
     authors = ", ".join(paper["authors"])
     return (
         f"📄 {paper['title']}\n"
@@ -266,30 +321,8 @@ def fetch_paper_real(paper_id: str, source: str = "arxiv") -> str:
     )[:MAX_TOOL_OUTPUT]
 
 
-def extract_citation_real(paper_id: str) -> str:
-    """Extract BibTeX citation for a paper by arXiv ID."""
-    paper = _arxiv_fetch(paper_id)
-    if paper is None:
-        return f"Paper not found on arXiv: {paper_id}"
-    first_author_last = paper["authors"][0].split()[-1] if paper["authors"] else "Unknown"
-    year = paper["published"][:4]
-    cite_key = f"{first_author_last}{year}_{paper['arxiv_id'].replace('.', '')}"
-    authors_bib = " and ".join(paper["authors"])
-    bibtex = (
-        f"@article{{{cite_key},\n"
-        f"  author = {{{authors_bib}}},\n"
-        f"  title = {{{{{paper['title']}}}}},\n"
-        f"  journal = {{arXiv preprint}},\n"
-        f"  year = {{{year}}},\n"
-        f"  eprint = {{{paper['arxiv_id']}}},\n"
-        f"  archivePrefix = {{arXiv}},\n"
-        f"}}"
-    )
-    return bibtex
-
-
-def check_grammar_stub(text: str) -> str:
-    """Check grammar and writing style. Requires LanguageTool (pip install language-tool-python)."""
+def check_grammar_real(text: str) -> str:
+    """Check grammar and writing style using LanguageTool."""
     try:
         import language_tool_python
 
@@ -307,7 +340,7 @@ def check_grammar_stub(text: str) -> str:
             lines.append("")
         return "\n".join(lines)[:MAX_TOOL_OUTPUT]
     except ImportError:
-        return f"[STUB] LanguageTool not installed. To enable grammar checking:\n" f"  pip install language-tool-python\n" f"Text length: {len(text)} chars"
+        return "LanguageTool is not installed. Run:\n" "  pip install language-tool-python\n" "Then try again."
 
 
 def manage_bib_real(action: str, bib_file: str = "references.bib", entry: str = "") -> str:
@@ -373,6 +406,62 @@ def manage_bib_real(action: str, bib_file: str = "references.bib", entry: str = 
 
 
 # ---------------------------------------------------------------------------
+# arXiv PDF download
+# ---------------------------------------------------------------------------
+
+
+def download_paper_real(arxiv_id: str, output_dir: str = "paper_pdf") -> str:
+    """
+    Download a paper PDF from arXiv and save locally.
+
+    Parameters
+    ----------
+    arxiv_id : str
+        arXiv ID (e.g., "2305.14135" or "2305.14135v3").
+        Accepts full URLs like "https://arxiv.org/abs/2305.14135" as well.
+    output_dir : str
+        Subdirectory under workspace root to save the PDF.
+        Defaults to "paper_pdf/".
+
+    Returns
+    -------
+    str
+        Path to the downloaded PDF, or an error message.
+    """
+    # Normalize arXiv ID
+    arxiv_id = _normalize_arxiv_id(arxiv_id)
+
+    if not arxiv_id:
+        return "Error: Empty arXiv ID."
+
+    out_dir = (WORKDIR / output_dir).resolve()
+    if not out_dir.is_relative_to(WORKDIR):
+        return f"Error: output_dir escapes workspace: {output_dir}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
+    pdf_path = out_dir / f"{arxiv_id}.pdf"
+
+    # Skip if already downloaded
+    if pdf_path.exists():
+        return f"✅ Already downloaded: {pdf_path}"
+
+    try:
+        req = urllib.request.Request(pdf_url, headers={"User-Agent": "TandemScholar/1.0"})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = resp.read()
+        pdf_path.write_bytes(data)
+        size_kb = len(data) / 1024
+        return f"✅ Downloaded: {pdf_path} ({size_kb:.0f} KB)"
+    except urllib.error.HTTPError as exc:
+        return f"Error: arXiv PDF download failed (HTTP {exc.code}): {arxiv_id}"
+    except urllib.error.URLError as exc:
+        return f"Error: arXiv unreachable: {exc.reason}"
+    except Exception as exc:
+        return f"Error: download failed: {exc}"
+
+
+# ---------------------------------------------------------------------------
 # Tool Registry
 # ---------------------------------------------------------------------------
 def create_academic_tools() -> ToolRegistry:
@@ -381,15 +470,17 @@ def create_academic_tools() -> ToolRegistry:
 
     registry.register(
         name="search_papers",
-        description="Search academic databases (arXiv, Semantic Scholar, PubMed) for papers.",
+        description="Search academic databases (arXiv) for papers.",
         parameters={
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Search query"},
                 "source": {
                     "type": "string",
-                    "enum": ["arxiv", "semantic_scholar", "pubmed", "dblp"],
-                    "description": "Database to search",
+                    "enum": [
+                        "arxiv",
+                    ],
+                    "description": ("Database to search. Currently only arXiv is supported. " "TODO: add Semantic Scholar, DBLP, PubMed backends."),
                 },
                 "max_results": {
                     "type": "integer",
@@ -402,30 +493,25 @@ def create_academic_tools() -> ToolRegistry:
     )
 
     registry.register(
-        name="fetch_paper",
-        description="Fetch paper metadata, abstract, and (if available) full text.",
+        name="get_paper",
+        description=("Fetch paper information from arXiv. " "Supports multiple output formats: 'metadata' (full info), 'bibtex' (BibTeX citation), " "or 'abstract' (plain abstract only)."),
         parameters={
             "type": "object",
             "properties": {
-                "paper_id": {"type": "string", "description": "arXiv ID, DOI, or database ID"},
-                "source": {"type": "string", "description": "Source database"},
+                "paper_id": {"type": "string", "description": "arXiv ID (e.g. '2305.14135'). Accepts full URLs."},
+                "format": {
+                    "type": "string",
+                    "enum": ["metadata", "bibtex", "abstract"],
+                    "description": "Output format (default: 'metadata')",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "Data source. Only 'arxiv' supported currently.",
+                },
             },
             "required": ["paper_id"],
         },
-        handler=fetch_paper_real,
-    )
-
-    registry.register(
-        name="extract_citation",
-        description="Extract BibTeX citation for a paper.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "paper_id": {"type": "string", "description": "arXiv ID or DOI"},
-            },
-            "required": ["paper_id"],
-        },
-        handler=extract_citation_real,
+        handler=get_paper_real,
     )
 
     registry.register(
@@ -444,7 +530,7 @@ def create_academic_tools() -> ToolRegistry:
 
     registry.register(
         name="check_grammar",
-        description="Check text for grammar, style, and clarity issues. Requires language-tool-python (auto-detects).",
+        description="Check text for grammar, style, and clarity issues.",
         parameters={
             "type": "object",
             "properties": {
@@ -452,7 +538,7 @@ def create_academic_tools() -> ToolRegistry:
             },
             "required": ["text"],
         },
-        handler=check_grammar_stub,
+        handler=check_grammar_real,
     )
 
     registry.register(
@@ -472,6 +558,26 @@ def create_academic_tools() -> ToolRegistry:
             "required": ["action"],
         },
         handler=manage_bib_real,
+    )
+
+    registry.register(
+        name="download_paper",
+        description="Download a paper PDF from arXiv to the local paper_pdf/ directory.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "arxiv_id": {
+                    "type": "string",
+                    "description": "arXiv ID (e.g., '2305.14135'). Accepts full arXiv URLs as well.",
+                },
+                "output_dir": {
+                    "type": "string",
+                    "description": "Subdirectory to save the PDF (default: 'paper_pdf')",
+                },
+            },
+            "required": ["arxiv_id"],
+        },
+        handler=download_paper_real,
     )
 
     return registry

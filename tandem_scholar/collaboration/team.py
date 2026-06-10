@@ -19,7 +19,6 @@ from pathlib import Path
 
 from tandem_scholar.config import (
     IDLE_TIMEOUT,
-    MODEL,
     POLL_INTERVAL,
     TEAM_DIR,
     WORKDIR,

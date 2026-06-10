@@ -27,6 +27,7 @@ from neo4j import GraphDatabase
 import chromadb
 from sentence_transformers import SentenceTransformer
 from openai import OpenAI
+import torch
 
 # ======================== 配置区 ========================
 
@@ -37,6 +38,7 @@ CHROMA_PERSIST_DIR = "paper_kg/chroma_db"
 
 # --- 向量库配置 ---
 EMBEDDING_MODEL_NAME = "/home/hzx/tandem-scholar/paper_kg/Models/BAAI/bge-large-en-v1.5"
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 50
 BATCH_EMBED_SIZE = 64
@@ -44,13 +46,15 @@ BATCH_EMBED_SIZE = 64
 # --- Neo4j 配置 ---
 NEO4J_URI = "bolt://localhost:7687"
 NEO4J_USER = "neo4j"
-NEO4J_PASSWORD = "asdfghjk"
+NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "")
 
 # --- 本地 LLM 配置（用于图谱抽取）---
-LLM_API_BASE = "http://localhost:8000/v1"
-LLM_MODEL_NAME = "qwopus3.5-9B-coder"
+LLM_API_BASE = os.getenv("CLOUD_BASE_URL", "http://127.0.0.1:3001/v1")
+LLM_API_KEY = os.getenv("CLOUD_API_KEY", "")
+LLM_MODEL_NAME = "auto"
 LLM_MAX_RETRIES = 3
 LLM_RETRY_DELAY = 2
+
 
 # --- 图谱抽取配置 ---
 KG_EXTRACT_MAX_CHARS = 3000
@@ -62,7 +66,7 @@ class VectorDBBuilder:
     """向量库构建器（ChromaDB + BGE）"""
 
     def __init__(self, persist_dir: str, embedding_model_name: str):
-        self.model = SentenceTransformer(embedding_model_name)
+        self.model = SentenceTransformer(embedding_model_name, device=DEVICE)
         self.client = chromadb.PersistentClient(path=persist_dir)
         self.collection = self.client.get_or_create_collection(name="academic_papers", metadata={"hnsw:space": "cosine"})
         print(f"[VectorDB] Initialized with model: {embedding_model_name}")
@@ -125,69 +129,137 @@ class KnowledgeGraphBuilder:
     def close(self):
         self.driver.close()
 
+    def _normalize_llm_output(self, result: Dict, raw_content: str = "") -> Dict:
+        """
+        智能解析 LLM 输出，兼容推理型模型返回 {"thought": "..."} 的异常格式
+        """
+        entities = result.get("entities", [])
+        relations = result.get("relations", [])
+
+        # 顶层有数据 → 直接返回
+        if entities or relations:
+            return {"entities": entities, "relations": relations}
+
+        # 检查嵌套
+        for key, value in result.items():
+            if isinstance(value, dict):
+                if "entities" in value and not entities:
+                    entities = value["entities"]
+                if "relations" in value and not relations:
+                    relations = value["relations"]
+        if entities or relations:
+            return {"entities": entities, "relations": relations}
+
+        # 从 thought / raw_content 中提取
+        search_text = result.get("thought", "") or raw_content
+        if search_text:
+            print(f"[KG] ⚠️ LLM 只返回了 thought，尝试提取...")
+
+            # 搜索嵌入的 JSON 块
+            start_indices = [i for i, c in enumerate(search_text) if c == "{"]
+            for start in reversed(start_indices):
+                for end in range(len(search_text), start, -1):
+                    candidate = search_text[start:end]
+                    if candidate.count("{") == candidate.count("}"):
+                        try:
+                            extracted = json.loads(candidate)
+                            if "entities" in extracted or "relations" in extracted:
+                                entities = extracted.get("entities", [])
+                                relations = extracted.get("relations", [])
+                                if entities or relations:
+                                    print(f"[KG] ✅ 从文本中提取到 JSON 子串")
+                                    return {"entities": entities, "relations": relations}
+                        except:
+                            continue
+                        break
+
+            # 正则兜底：匹配 "BERT - Model/Method" 格式
+            entity_patterns = re.findall(r"[\d.\-\s]*['\"]?([A-Z][A-Za-z0-9\-]+(?:\s+[A-Za-z0-9\-]+)*)['\"]?\s*[-–—]\s*(?:\w+/)?(Method|Dataset|Metric|Task)", search_text, re.IGNORECASE)
+            for name, etype in entity_patterns:
+                entities.append({"name": name.strip(), "type": etype, "summary": ""})
+            if entity_patterns:
+                print(f"[KG] ✅ 正则兜底提取到 {len(entities)} 个实体")
+
+        if not entities and not relations:
+            print(f"[KG] ❌ 所有解析策略失败, result keys: {list(result.keys())}")
+
+        return {"entities": entities, "relations": relations}
+
     def extract_kg_from_text(self, text: str, paper_id: str) -> Dict:
-        """调用本地 LLM 从文本中抽取实体和关系（含摘要和关系描述）"""
-        prompt = f"""You are an expert in academic knowledge graph extraction.
-Extract entities and relationships from the following academic paper excerpt.
+        print(f"[KG] 开始抽取论文 {paper_id}，文本长度: {len(text)} 字符")
 
-Entity types: Method, Dataset, Metric, Task
-Relationship types: PROPOSES, USES, EVALUATED_ON, OUTPERFORMS, EXTENDS, COMPARED_WITH
+        prompt = f"""You are a knowledge graph extraction API. Extract entities and relationships from the academic paper excerpt.
 
-The paper ID is: {paper_id}
+    CRITICAL: Output ONLY a JSON object with exactly two keys: "entities" and "relations".
+    Do NOT include "thought", "reasoning", or any other key.
 
-Text content:
-{text}
+    Entity types: Method, Dataset, Metric, Task
+    Relation types: PROPOSES, USES, EVALUATED_ON, OUTPERFORMS, EXTENDS, COMPARED_WITH
 
-Please output STRICTLY in JSON format:
-{{
-  "entities": [
+    Paper ID: {paper_id}
+
+    Text:
+    {text}
+
+    Example output:
     {{
-      "name": "LoRA",
-      "type": "Method",
-      "summary": "A parameter-efficient fine-tuning method that injects low-rank decomposition matrices into transformer layers, reducing trainable parameters by 10,000x compared to full fine-tuning."
+    "entities": [
+        {{"name": "BERT", "type": "Method", "summary": "A bidirectional transformer pre-training method."}},
+        {{"name": "GLUE", "type": "Dataset", "summary": "A benchmark for natural language understanding."}}
+    ],
+    "relations": [
+        {{"source": "BERT", "target": "GLUE", "type": "EVALUATED_ON", "description": "BERT achieved 80.5% on GLUE."}}
+    ]
     }}
-  ],
-  "relations": [
-    {{
-      "source": "LoRA",
-      "target": "GLUE Benchmark",
-      "type": "EVALUATED_ON",
-      "description": "LoRA achieved 89.3 average score on GLUE, within 0.4% of full fine-tuning with only 0.01% of trainable parameters."
-    }}
-  ]
-}}
 
-CRITICAL RULES:
-- Entity names must be normalized (e.g., "BERT" not "the BERT model", "LoRA" not "Low-Rank Adaptation")
-- Every entity MUST have a "summary" field: one concise sentence describing what it is / what it does.
-- Every relation MUST have a "description" field: one sentence capturing the key quantitative or qualitative finding. This is THE most important field — it condenses the paper's evidence into a retrievable fact.
-- Only extract clearly stated entities and relationships. Do NOT fabricate.
-- Entity type must be one of: Method, Dataset, Metric, Task
-"""
+    Now extract from the text above. Output ONLY the JSON:"""
 
         for attempt in range(LLM_MAX_RETRIES):
             try:
                 response = self.llm_client.chat.completions.create(
                     model=self.llm_model,
-                    messages=[{"role": "user", "content": prompt}],
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are a structured data extraction API. "
+                                "You MUST output ONLY valid JSON with exactly these two keys: "
+                                '"entities" (list) and "relations" (list). '
+                                'Never output "thought", "reasoning", "explanation" or any other key. '
+                                "If you need to think, do it silently."
+                            ),
+                        },
+                        {"role": "user", "content": prompt},
+                    ],
                     temperature=0.1,
                     response_format={"type": "json_object"},
                 )
-                result = json.loads(response.choices[0].message.content)
+                raw_content = response.choices[0].message.content
+                print(f"[KG] LLM 原始输出 (前500字符): {raw_content[:500]}")
 
-                if "entities" in result and "relations" in result:
+                result = json.loads(raw_content)
+
+                # ★ 关键修复：智能解析
+                result = self._normalize_llm_output(result, raw_content)
+
+                if result.get("entities") or result.get("relations"):
+                    ent_count = len(result.get("entities", []))
+                    rel_count = len(result.get("relations", []))
+                    print(f"[KG] ✅ 抽取成功: {ent_count} 个实体, {rel_count} 个关系")
                     return result
                 else:
-                    print(f"  [KG] LLM output missing keys, retry {attempt + 1}...")
+                    print(f"[KG] ⚠️ 解析后仍为空, 重试 {attempt + 1}...")
+                    if attempt == LLM_MAX_RETRIES - 1:
+                        print(f"[KG] ❌ 最终失败, LLM 完整输出:\n{raw_content[:2000]}")
 
-            except json.JSONDecodeError:
-                print(f"  [KG] LLM output not valid JSON, retry {attempt + 1}...")
+            except json.JSONDecodeError as e:
+                print(f"[KG] ⚠️ JSON 解析失败: {e}, 重试 {attempt + 1}...")
             except Exception as e:
-                print(f"  [KG] LLM call error: {e}, retry {attempt + 1}...")
+                print(f"[KG] ⚠️ LLM 调用错误: {e}, 重试 {attempt + 1}...")
 
             time.sleep(LLM_RETRY_DELAY)
 
-        print(f"  [KG] Failed to extract KG after {LLM_MAX_RETRIES} retries")
+        print(f"[KG] ❌ 抽取失败，超过最大重试次数")
         return {"entities": [], "relations": []}
 
     def write_to_neo4j(self, paper_id: str, chunk_ids: List[str], kg_data: Dict):
@@ -235,8 +307,8 @@ CRITICAL RULES:
                 try:
                     session.run(
                         """
-                        MATCH (s {name: $source})
-                        MATCH (t {name: $target})
+                        MATCH (s:Method|Dataset|Metric|Task {name: $source})
+                        MATCH (t:Method|Dataset|Metric|Task {name: $target})
                         MERGE (s)-[r:RELATES_TO {type: $rtype}]->(t)
                         SET r.description = COALESCE($description, r.description, ''),
                             r.source_paper = COALESCE(r.source_paper, []) + [$paper_id]
@@ -415,7 +487,7 @@ def main():
 
     # 初始化构建器
     vec_builder = VectorDBBuilder(CHROMA_PERSIST_DIR, EMBEDDING_MODEL_NAME)
-    llm_client = OpenAI(base_url=LLM_API_BASE, api_key="not-needed")
+    llm_client = OpenAI(base_url=LLM_API_BASE, api_key=LLM_API_KEY)
     kg_builder = KnowledgeGraphBuilder(NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD, llm_client, LLM_MODEL_NAME)
 
     # 获取所有 PDF 文件列表

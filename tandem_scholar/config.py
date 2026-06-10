@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
+import torch
 
 load_dotenv(override=True)
 
@@ -16,18 +17,22 @@ load_dotenv(override=True)
 WORKDIR = Path.cwd()
 
 # -- Model --
-CLOUD_BASE_URL = os.getenv("CLOUD_BASE_URL", "https://api.deepseek.com/beta")
-CLOUD_API_KEY = os.getenv("CLOUD_API_KEY", "")
-CLOUD_MODEL = os.getenv("CLOUD_MODEL", "deepseek-chat")
+CLOUD_BASE_URL = os.getenv("CLOUD_BASE_URL")
+CLOUD_API_KEY = os.getenv("CLOUD_API_KEY")
+CLOUD_MODEL = os.getenv("CLOUD_MODEL")
 
-MODEL = os.getenv("MODEL", CLOUD_MODEL)
-PRIMARY_MODEL = MODEL
+PRIMARY_MODEL = CLOUD_MODEL
 FALLBACK_MODEL = os.getenv("FALLBACK_MODEL_ID")
 
 # -- Local model for routing / simple tasks --
 LOCAL_BASE_URL = os.getenv("LOCAL_BASE_URL")
 LOCAL_MODEL = os.getenv("LOCAL_MODEL")
 LOCAL_API_KEY = os.getenv("LOCAL_API_KEY")
+
+# -- Local model sampling parameters --
+LOCAL_TEMPERATURE = float(os.getenv("LOCAL_TEMPERATURE", "0.7"))
+LOCAL_TOP_P = float(os.getenv("LOCAL_TOP_P", "0.9"))
+LOCAL_TOP_K = int(os.getenv("LOCAL_TOP_K", "50"))
 
 # -- Directories (dot-prefixed = internal state) --
 SKILLS_DIR = WORKDIR / "skills"
@@ -39,6 +44,7 @@ MEMORY_DIR = WORKDIR / ".memory"
 MEMORY_INDEX = MEMORY_DIR / "MEMORY.md"
 WORKTREES_DIR = WORKDIR / ".worktrees"
 TOOL_RESULTS_DIR = WORKDIR / ".task_outputs" / "tool-results"
+LOGS_DIR = WORKDIR / "logs"
 DURABLE_CRON_PATH = WORKDIR / ".scheduled_tasks.json"
 
 # -- Thresholds --
@@ -62,6 +68,9 @@ EMBEDDING_MODEL_NAME = os.getenv(
     str(WORKDIR / "paper_kg" / "Models" / "BAAI" / "bge-large-en-v1.5"),
 )
 CHROMA_COLLECTION = "academic_papers"
+
+# -- Device (auto-detect GPU/CPU) --
+DEVICE = os.getenv("EMBEDDING_DEVICE", "cuda" if torch.cuda.is_available() else "cpu")
 
 # -- KG retrieval safety limits (防止上下文爆炸) --
 KG_MAX_HOPS = 2  # 图谱检索最大跳数

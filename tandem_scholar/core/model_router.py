@@ -32,7 +32,51 @@ from typing import Any
 
 from openai import OpenAI
 
-from tandem_scholar.config import CLOUD_BASE_URL, CLOUD_API_KEY, CLOUD_MODEL, MODEL
+from tandem_scholar.config import (
+    CLOUD_BASE_URL,
+    CLOUD_API_KEY,
+    CLOUD_MODEL,
+    LOCAL_BASE_URL,
+    LOCAL_MODEL,
+    LOCAL_API_KEY,
+    LOCAL_TEMPERATURE,
+    LOCAL_TOP_P,
+    LOCAL_TOP_K,
+    LOGS_DIR,
+)
+
+# ---------------------------------------------------------------------------
+# Log file helper — write debug logs to disk with timestamped filenames
+# ---------------------------------------------------------------------------
+_LOG_DIR = LOGS_DIR
+_TIMESTAMP_CACHE: list[str] = [""]  # set once per session
+_ROUND_COUNTER: list[int] = [0]  # incremented each _debug_input call
+
+
+def _ensure_log_dir() -> None:
+    _LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _round_timestamp() -> str:
+    """Return a stable timestamp for the current session."""
+    if not _TIMESTAMP_CACHE[0]:
+        from datetime import datetime
+
+        _TIMESTAMP_CACHE[0] = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    return _TIMESTAMP_CACHE[0]
+
+
+def _log_to_file(content: str) -> None:
+    """Append to the single session log file ``logs/{timestamp}.log``.
+
+    All rounds (input + output) go into one file in chronological order.
+    """
+    _ensure_log_dir()
+    ts = _round_timestamp()
+    path = _LOG_DIR / f"{ts}.log"
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(content)
+        f.write("\n")
 
 
 # ---------------------------------------------------------------------------
@@ -112,13 +156,6 @@ _CLOUD_TOOLS = {
 }
 
 
-def _fix_markdown(text: str) -> str:
-    """Add required spaces after markdown markers (##text → ## text, 1.text → 1. text)."""
-    # text = _MD_HDR_FIX.sub(r"\1\2 \3", text)
-    # text = _MD_NUM_FIX.sub(r"\1\2 \3", text)
-    return text
-
-
 # ---------------------------------------------------------------------------
 # DEBUG helpers — log model input / output for troubleshooting
 # ---------------------------------------------------------------------------
@@ -138,6 +175,14 @@ def _debug_input(openai_kwargs: dict) -> None:
     """Log a compact summary of what is sent to the LLM."""
     msgs = openai_kwargs.get("messages", [])
     tools = openai_kwargs.get("tools", [])
+
+    # ── Full dump for file log ──
+    _ROUND_COUNTER[0] += 1
+    round_num = _ROUND_COUNTER[0]
+    full_dump = json.dumps(openai_kwargs, indent=2, ensure_ascii=False, default=str)
+    _log_to_file(f"\n{'='*60}\n[Round {round_num} INPUT]\n{'='*60}\n{full_dump}")
+
+    # ── Compact summary for console ──
 
     lines = [f"{_GREEN}{_SEP}{_RESET}"]
 
@@ -175,6 +220,25 @@ def _debug_output(
 ) -> None:
     """Log what the LLM returned after the stream is exhausted."""
     full_text = "".join(accumulated_text)
+
+    # ── Full dump for file log ──
+    round_num = _ROUND_COUNTER[0]
+    output_dump = {
+        "stop_reason": stop_reason,
+        "text": full_text,
+        "tool_calls": [
+            {
+                "id": entry["id"],
+                "name": entry["name"],
+                "arguments": entry["arguments"],
+            }
+            for idx in sorted(tool_call_map.keys())
+            for entry in [tool_call_map[idx]]
+        ],
+    }
+    _log_to_file(f"\n{'='*60}\n[Round {round_num} OUTPUT]\n{'='*60}\n{json.dumps(output_dump, indent=2, ensure_ascii=False)}")
+
+    # ── Compact summary for console ──
 
     # Build tool-call summary from the accumulated map
     tool_summary: list[str] = []
@@ -279,9 +343,9 @@ class ModelRouter:
             )
 
         # Local client (OpenAI-compatible, e.g. vLLM / Ollama)
-        self.local_base_url = os.getenv("LOCAL_BASE_URL")
-        self.local_model = os.getenv("LOCAL_MODEL")
-        self.local_api_key = os.getenv("LOCAL_API_KEY")
+        self.local_base_url = LOCAL_BASE_URL
+        self.local_model = LOCAL_MODEL
+        self.local_api_key = LOCAL_API_KEY
         self.local_client: Any = None
         if self.local_base_url:
             try:
@@ -519,6 +583,13 @@ class ModelRouter:
             "stream": True,
             "max_tokens": kwargs.get("max_tokens", 8000),
         }
+
+        # Apply local sampling parameters when routing to local model
+        if decision.provider == "local":
+            openai_kwargs["temperature"] = LOCAL_TEMPERATURE
+            openai_kwargs["top_p"] = LOCAL_TOP_P
+            openai_kwargs["extra_body"] = {"top_k": LOCAL_TOP_K}
+
         system = kwargs.get("system", "")
         if system:
             openai_kwargs["messages"] = [{"role": "system", "content": system}] + openai_kwargs["messages"]
@@ -601,18 +672,17 @@ class ModelRouter:
 
     # ------------------------------------------------------------------
     def _judge_with_local(self, message: str, available_tools: set) -> RouteDecision:
-        """Ask the local model to classify the query. 增强鲁棒性"""
+        """Ask the local model to judge which provider to use"""
         if not self.local_client:
-            return RouteDecision(provider="cloud", model=MODEL, tools_needed=True, confidence=1.0, reason="no local model available")
+            raise RuntimeError("No local client available for routing judgment")
 
         # 优化 Prompt，加入明确的 Few-shot 示例
         user_prompt = f"""Message: {message}
-Available tools: {', '.join(available_tools) if available_tools else 'none'}
 
 Examples:
 - "帮我总结一下这篇论文" -> {{"model": "local", "tools_needed": true, "selected_tool": "read_file", "confidence": 0.9, "reason": "simple read task"}}
 - "对比这两篇论文的创新点" -> {{"model": "cloud", "tools_needed": true, "selected_tool": "search_papers", "confidence": 0.9, "reason": "complex reasoning"}}
-Now, reason about what's needed and output your decision as JSON."""
+Now, reason about which model should handle this message and output your decision as JSON like above, with keys: model (local/cloud), confidence (0.0-1.0), reason (short text)."""
 
         try:
             resp = self.local_client.chat.completions.create(
@@ -621,12 +691,13 @@ Now, reason about what's needed and output your decision as JSON."""
                     {"role": "system", "content": ROUTER_SYSTEM_PROMPT},
                     {"role": "user", "content": user_prompt},
                 ],
-                temperature=0.1,
-                max_tokens=300,
+                temperature=1.0,
+                top_p=0.95,
+                top_k=64,
                 response_format={"type": "json_object"},  # 确保本地模型支持此参数
             )
             raw = resp.choices[0].message.content or "{}"
-            print(f"[Router Debug] Raw local model response: {repr(raw)}")
+            print(f"{_BOLD}[Router Judge] Raw local model response: {repr(raw)}")
 
             # 核心修复：使用正则提取 JSON，防止小模型输出多余字符导致解析崩溃
             json_match = re.search(r"\{.*\}", raw, re.DOTALL)
@@ -647,7 +718,7 @@ Now, reason about what's needed and output your decision as JSON."""
 
         return RouteDecision(
             provider=provider if provider in ("local", "cloud") else "local",
-            model=self.local_model if provider == "local" else MODEL,
+            model=self.local_model if provider == "local" else CLOUD_MODEL,
             tools_needed=data.get("tools_needed", True),
             selected_tool=data.get("selected_tool", ""),
             confidence=data.get("confidence", 0.5),

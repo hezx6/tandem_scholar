@@ -81,14 +81,18 @@ def run_write(path: str, content: str) -> str:
         return f"Error: {exc}"
 
 
-def run_edit(path: str, old_text: str, new_text: str) -> str:
+def run_edit(path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
     try:
         fp = _safe_path(path)
         text = fp.read_text()
         if old_text not in text:
             return f"Error: Text not found in {path}"
-        fp.write_text(text.replace(old_text, new_text, 1))
-        return f"Edited {path}"
+        count = -1 if replace_all else 1
+        new = text.replace(old_text, new_text, count)
+        fp.write_text(new)
+        occurrences = text.count(old_text) if replace_all else 1
+        replaced = min(occurrences, new.count(new_text) if replace_all else 1)
+        return f"Edited {path} ({replaced} occurrence(s) replaced)"
     except Exception as exc:
         return f"Error: {exc}"
 
@@ -161,13 +165,14 @@ def create_base_tools(todo: TodoManager | None = None) -> ToolRegistry:
 
     registry.register(
         name="edit_file",
-        description="Replace exact text in a file (single occurrence).",
+        description="Replace exact text in a file. Set replace_all=true to replace all occurrences.",
         parameters={
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
                 "old_text": {"type": "string"},
                 "new_text": {"type": "string"},
+                "replace_all": {"type": "boolean", "description": "Replace all occurrences (default: false, replaces first only)"},
             },
             "required": ["path", "old_text", "new_text"],
         },
@@ -185,32 +190,32 @@ def create_base_tools(todo: TodoManager | None = None) -> ToolRegistry:
         handler=run_glob,
     )
 
-    if todo is not None:
-        registry.register(
-            name="TodoWrite",
-            description="Update task list. Track progress on multi-step work.",
-            parameters={
-                "type": "object",
-                "properties": {
+    # TodoWrite — always register; uses a no‑op when no TodoManager is provided
+    registry.register(
+        name="TodoWrite",
+        description="Update task list. Track progress on multi-step work.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
                     "items": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": {"type": "string"},
-                                "content": {"type": "string"},
-                                "status": {
-                                    "type": "string",
-                                    "enum": ["pending", "in_progress", "completed"],
-                                },
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "content": {"type": "string"},
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "in_progress", "completed"],
                             },
-                            "required": ["id", "content", "status"],
                         },
-                    }
-                },
-                "required": ["items"],
+                        "required": ["id", "content", "status"],
+                    },
+                }
             },
-            handler=lambda items: todo.update(items),
-        )
+            "required": ["items"],
+        },
+        handler=lambda items: todo.update(items) if todo else "TodoWrite: no TodoManager configured (task list not persisted).",
+    )
 
     return registry

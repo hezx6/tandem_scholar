@@ -3,15 +3,18 @@ name = "tandem-scholar"
 version = "0.1.0"
 description = "An AI agent harness for academic paper writing — draft, research, revise, and polish scholarly manuscripts"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "chainlit>=2.11.1",
-    "magic-pdf[full]>=0.6.1",
+    "chromadb>=1.5.9",
+    "language-tool-python>=3.4.0",
     "modelscope>=1.37.1",
+    "neo4j>=6.2.0",
     "openai>=1.0.0",
     "opencv-python>=4.13.0.92",
     "python-dotenv>=1.0.0",
     "pyyaml>=6.0",
+    "sentence-transformers>=5.5.1",
     "ultralytics>=8.4.60",
 ]
 

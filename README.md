@@ -2,41 +2,48 @@
 
 > An AI agent harness for academic paper writing — draft, research, revise, and polish scholarly manuscripts.
 >
-> Features a **GraphRAG knowledge architecture** with intent-driven routing: Knowledge Graph for structure,
-> Vector DB for evidence, and Skills for orchestration.
+> Features a **three-tier memory architecture** (forms → functions → dynamics) with intent-driven
+> GraphRAG retrieval: Knowledge Graph for structure, Vector DB for evidence, and LLM rerank for precision.
 
 ---
 
 ## Architecture Overview
 
-### Three-Layer Design: Memory → Tool → Skill
+### Three-Tier Memory Architecture
 
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│  Agent Loop (core/agent_loop.py)                                 │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │  Skills ← orchestrate                                     │   │
-│  │  ┌── draft-lit-review ─────────────────────────────────┐ │   │
-│  │  │  search_entity → get_paper_subgraph → retrieve_chunks│ │   │
-│  │  └──────────────────────────────────────────────────────┘ │   │
-│  │  ┌── find-research-gap ────────────────────────────────┐ │   │
-│  │  │  explore_relation → coverage matrix → gap report    │ │   │
-│  │  └──────────────────────────────────────────────────────┘ │   │
-│  │                                                          │   │
-│  │  Tools ← atomic capabilities                             │   │
-│  │  ┌── Base: read_file, write_file, edit_file, bash ────┐ │   │
-│  │  ├── Academic: search_papers, fetch_paper, compile     │ │   │
-│  │  ├── GraphRAG: search_entity, explore_relation,        │ │   │
-│  │  │             get_paper_subgraph, retrieve_chunks     │ │   │
-│  │  └── Orchestration: task, load_skill, compact, ...   ┘ │   │
-│  │                                                          │   │
-│  │  Memory ← bottom layer                                   │   │
-│  │  ┌── Knowledge Graph (Neo4j): entities, relations       │ │   │
-│  │  ├── Vector DB (ChromaDB): text chunks via BGE          │ │   │
-│  │  ├── Manuscript Memory: tex/bib structural cache        │ │   │
-│  │  └── Persistent Memory: cross-session notes             │ │   │
-│  └──────────────────────────────────────────────────────────┘   │
-└──────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────┐
+│  Agent Loop (core/agent_loop.py)                                     │
+│                                                                      │
+│  ┌──────────────────────────────────────────────────────────────┐   │
+│  │  Skills ← orchestrate                                         │   │
+│  │  ┌── draft-lit-review ────────────────────────────────────┐  │   │
+│  │  │  search_entity → explore_relation → retrieve_chunks   │  │   │
+│  │  └────────────────────────────────────────────────────────┘  │   │
+│  │  ┌── find-research-gap ───────────────────────────────────┐  │   │
+│  │  │  explore_relation → coverage matrix → gap report      │  │   │
+│  │  └────────────────────────────────────────────────────────┘  │   │
+│  │                                                              │   │
+│  │  Tools ← atomic capabilities                                 │   │
+│  │  ┌── read_file, write_file, edit_file, bash               │   │   │
+│  │  ├── search_papers, compile_latex, manage_bibliography    │   │   │
+│  │  ├── search_entity, explore_relation, retrieve_chunks     │   │   │
+│  │  └── task, load_skill, compact, memory_write, ...       ┘ │   │
+│  │                                                              │   │
+│  │  Memory ← three-tier system (memory/)                        │   │
+│  │  ┌── dynamics/  ── retrieval (3-layer + LLM rerank)        │   │
+│  │  │                 formation (incremental KG extraction)     │   │
+│  │  │                 evolution (dedup, stale, forget)          │   │
+│  │  ├── functions/ ── factual (vector+graph+summary unified)   │   │
+│  │  │                 experiential (cases + strategies + conv)  │   │
+│  │  │                 working (editing context + goals)         │   │
+│  │  │                 manuscript (tex/bib structural cache)     │   │
+│  │  ├── forms/     ── flat (ChromaDB vector store)             │   │
+│  │  │                 planar (Neo4j graph + citation graph)     │   │
+│  │  │                 hierarchical (LLM paper summarization)    │   │
+│  │  └──────────────────────────────────────────────────────────┘   │
+│  └──────────────────────────────────────────────────────────────────┘   │
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
 ### Intent-Driven GraphRAG
@@ -49,8 +56,9 @@ The Agent selects retrieval strategy based on **writing intent**:
 | Compare two methods | Relation reasoning → subgraph | `explore_relation` |
 | Summarize a single paper | Local structure → subgraph | `get_paper_subgraph` |
 | Need exact quote/data | KG → paper IDs → vector RAG | `retrieve_chunks` |
+| Broad literature search | 3-layer fallback + LLM rerank | `RetrievalEngine.retrieve()` |
 
-**Principle: Summary first, evidence on demand.** The first three tools return graph-structured summaries only. Only `retrieve_chunks` triggers expensive vector RAG.
+**Principle: Structure first, evidence on demand.** KG tools return summaries only. Vector RAG is triggered only when precise evidence is needed. All results pass through LLM rerank for optimal ordering.
 
 ---
 
@@ -76,6 +84,7 @@ tandem-scholar/
 │   │   ├── permissions.py           #   PreToolUse/PostToolUse/Stop hooks + security
 │   │   ├── cron.py                  #   5-field cron scheduler + durable persistence
 │   │   ├── model_router.py          #   Cloud ↔ Local model routing + cost tracking
+│   │   ├── skill_loader.py          #   YAML frontmatter parser + L1/L2 skill injection
 │   │   └── hooks.py                 #   Model-selection callbacks
 │   │
 │   ├── planning/                    # Task tracking (adapted for papers)
@@ -89,19 +98,29 @@ tandem-scholar/
 │   │   ├── protocols.py             #   plan approval + shutdown handshake
 │   │   └── worktree.py              #   git worktree isolation per task
 │   │
-│   ├── knowledge/                   # On-demand domain expertise
-│   │   ├── skill_loader.py          #   YAML frontmatter + Layer-1/Layer-2 loading
-│   │   ├── memory.py                #   persistent cross-session memory (MEMORY.md)
-│   │   ├── manuscript_memory.py     #   tex/bib structural cache (sections, figures, citations)
-│   │   └── kg_memory.py             #   Neo4j + ChromaDB dual-track semantic memory
+│   ├── memory/                      # Three-tier memory system
+│   │   ├── __init__.py               #   Unified exports (VectorStore, GraphStore, ...)
+│   │   ├── forms/                    #   Tier 1 — physical storage forms
+│   │   │   ├── flat_memory.py        #     VectorStore (ChromaDB + BGE embeddings)
+│   │   │   ├── planar_memory.py      #     GraphStore + CitationGraph (Neo4j)
+│   │   │   └── hierarchical.py        #     HierarchicalSummary (LLM paper→section→points)
+│   │   ├── functions/                #   Tier 2 — functional interfaces
+│   │   │   ├── factual.py            #     FactualMemory (unified vector+graph+summary query)
+│   │   │   ├── experiential.py       #     ExperientialMemory (cases + strategies + MEMORY.md)
+│   │   │   ├── working.py            #     WorkingMemory (editing context + goal stack)
+│   │   │   └── manuscript_memory.py  #     ManuscriptMemory (tex/bib structural cache)
+│   │   └── dynamics/                 #   Tier 3 — lifecycle management
+│   │       ├── formation.py          #     FormationEngine (incremental paper→KG extraction)
+│   │       ├── evolution.py          #     EvolutionEngine (dedup, stale detection, forget)
+│   │       └── retrieval.py          #     RetrievalEngine (3-layer fallback + LLM rerank)
 │   │
 │   ├── plugins/                     # External tool integration
 │   │   └── mcp.py                   #   MCP server discovery + tool-pool merging
 │   │
 │   ├── tools/                       # Agent capabilities
 │   │   ├── base_tools.py            #   bash, read, write, edit, glob, TodoWrite
-│   │   ├── academic_tools.py        #   search_papers (arXiv), fetch_paper, compile_latex,
-│   │   │                            #   extract_citation, manage_bibliography, check_grammar
+│   │   ├── academic_tools.py        #   search_papers (arXiv), get_paper, compile_latex,
+│   │   │                            #   manage_bibliography, check_grammar, download_paper
 │   │   └── kg_tools.py              #   GraphRAG: search_entity, explore_relation,
 │   │                                #   get_paper_subgraph, retrieve_chunks
 │   │
@@ -153,10 +172,10 @@ tandem-scholar/
 | **Multi-Agent Collaboration** | ✅ | `collaboration/` |
 | **Plan Approval Protocol** | ✅ | `collaboration/protocols.py` |
 | **Worktree Isolation** | ✅ | `collaboration/worktree.py` |
-| **Persistent Memory** | ✅ | `knowledge/memory.py` |
-| **Manuscript Memory** | ✅ | `knowledge/manuscript_memory.py` |
-| **Skill Loader (L1/L2)** | ✅ | `knowledge/skill_loader.py` |
-| **Knowledge Graph Memory** | ✅ | `knowledge/kg_memory.py` — Neo4j + ChromaDB |
+| **Persistent Memory** | ✅ | `memory/functions/experiential.py` (MEMORY.md + cases + strategies) |
+| **Manuscript Memory** | ✅ | `memory/functions/manuscript_memory.py` (tex/bib structural cache) |
+| **Skill Loader (L1/L2)** | ✅ | `core/skill_loader.py` |
+| **Knowledge Graph Memory** | ✅ | `memory/forms/` — VectorStore + GraphStore + CitationGraph |
 | **arXiv Search** | ✅ | `tools/academic_tools.py` (real API) |
 | **BibTeX Management** | ✅ | `tools/academic_tools.py` (CRUD + dedup) |
 | **GraphRAG Tools** | ✅ | `tools/kg_tools.py` — 4 atomic tools |
@@ -202,6 +221,25 @@ NEO4J_USER=neo4j
 NEO4J_PASSWORD=your-password-here
 ```
 
+### Prerequisite: Start Neo4j (required for GraphRAG features)
+
+Before launching the app, ensure the Neo4j knowledge graph is running:
+
+```bash
+# Remove any existing container first, then start fresh
+sudo docker rm -f neo4j
+
+# Password is read from NEO4J_PASSWORD in your .env file
+sudo docker run -d --name neo4j \
+  -p 7474:7474 -p 7687:7687 \
+  -e NEO4J_AUTH=neo4j/$(grep NEO4J_PASSWORD .env | cut -d= -f2) \
+  -v /home/hzx/neo4j_data:/data \
+  neo4j:5
+```
+
+> If you skip this step, the agent will still work — it simply won't have
+> Knowledge Graph capabilities (KG tools will return "not connected").
+
 ### Run
 
 #### CLI mode
@@ -234,8 +272,6 @@ flowchart LR
 ### Step 1: Install dependencies
 
 ```bash
-# MinerU for PDF parsing
-pip install magic-pdf[full]
 
 # BGE embedding model (auto-downloaded by SentenceTransformer)
 # Or use offline model at paper_kg/Models/

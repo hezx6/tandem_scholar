@@ -89,6 +89,15 @@ class ToolRegistry:
 
     # ------------------------------------------------------------------
     def merge(self, other: ToolRegistry) -> None:
-        """Absorb another registry's tools (overwrites on conflict)."""
+        """Absorb another registry's tools. Logs a warning on name conflicts."""
+        conflicts = set(self._tools.keys()) & set(other._tools.keys())
+        if conflicts:
+            import logging
+
+            logger = logging.getLogger("tandem_scholar")
+            logger.warning(
+                "Tool name conflict(s) during merge — overwriting: %s",
+                ", ".join(sorted(conflicts)),
+            )
         self._tools.update(other._tools)
         self._handlers.update(other._handlers)

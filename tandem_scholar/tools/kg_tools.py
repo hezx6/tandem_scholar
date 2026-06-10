@@ -3,7 +3,7 @@ KG Tools — GraphRAG atomic tools for the Agent Loop.
 
 Four fine-grained tools that translate natural-language intents into
 KG queries. The Agent NEVER writes Cypher — all queries are encapsulated
-in KGMemoryManager.
+in GraphStore / VectorStore.
 
 Tool-to-Intent mapping:
   search_entity       → 实体寻址 (概念解释, NO vector RAG)
@@ -22,20 +22,37 @@ import json
 
 from tandem_scholar.config import KG_MAX_HOPS, KG_MAX_NODES, MAX_TOOL_OUTPUT
 from tandem_scholar.core.tool_dispatch import ToolRegistry
+from tandem_scholar.memory.forms.flat_memory import VectorStore
+from tandem_scholar.memory.forms.planar_memory import GraphStore
 
-# Lazy-initialized singleton
-_KG_MEMORY = None
+# Eager-initialized singletons (loaded once at startup, not on first tool call)
+_gs: GraphStore | None = None
+_vs: VectorStore | None = None
 
 
-def _get_kg():
-    """Lazy init + connect KGMemoryManager."""
-    global _KG_MEMORY
-    if _KG_MEMORY is None:
-        from tandem_scholar.knowledge.kg_memory import KGMemoryManager
+def _init_stores() -> tuple[GraphStore, VectorStore]:
+    """Initialize both graph and vector stores once at startup."""
+    gs = GraphStore()
+    gs.connect()
+    vs = VectorStore()
+    vs.connect()
+    return gs, vs
 
-        _KG_MEMORY = KGMemoryManager()
-        _KG_MEMORY.connect()
-    return _KG_MEMORY
+
+def _get_gs() -> GraphStore:
+    """Return the GraphStore singleton."""
+    global _gs
+    if _gs is None:
+        _gs, _ = _init_stores()
+    return _gs
+
+
+def _get_vs() -> VectorStore:
+    """Return the VectorStore singleton."""
+    global _vs
+    if _vs is None:
+        _, _vs = _init_stores()
+    return _vs
 
 
 # ---------------------------------------------------------------------------
@@ -51,15 +68,15 @@ def _search_entity(entity_name: str, entity_type: str | None = None) -> str:
     Returns: entity definition + related papers + relationships.
     NO vector RAG triggered.
     """
-    kg = _get_kg()
-    result = kg.search_entity(entity_name, entity_type)
+    gs = _get_gs()
+    result = gs.search_entity(entity_name, entity_type)
 
     if "error" in result:
         return f"search_entity error: {result['error']}"
 
     entities = result.get("entities", [])
     if not entities:
-        return f"No entity found matching '{entity_name}'.\n" f"Try a shorter or more general name, or use search_papers to find relevant literature first."
+        return f"No entity found matching '{entity_name}'.\n" "Try a shorter or more general name, or use search_papers to find relevant literature first."
 
     lines = [f'🔍 Entity search: "{entity_name}" — {len(entities)} result(s)\n']
     for i, ent in enumerate(entities, 1):
@@ -90,8 +107,8 @@ def _explore_relation(
     Returns: subgraph paths with relationship descriptions.
     NO vector RAG triggered.
     """
-    kg = _get_kg()
-    result = kg.explore_relation(source_entity, target_entity, relation_type)
+    gs = _get_gs()
+    result = gs.explore_relation(source_entity, target_entity, relation_type)
 
     if "error" in result:
         return f"explore_relation error: {result['error']}"
@@ -137,8 +154,8 @@ def _get_paper_subgraph(paper_id: str) -> str:
     Returns: methods, datasets, metrics used in the paper.
     NO vector RAG triggered.
     """
-    kg = _get_kg()
-    result = kg.get_paper_subgraph(paper_id)
+    gs = _get_gs()
+    result = gs.get_paper_subgraph(paper_id)
 
     if "error" in result:
         return f"get_paper_subgraph error: {result['error']}"
@@ -200,10 +217,8 @@ def _retrieve_chunks(
     top_k : int
         Max chunks to return (default 3, hard limit KG_MAX_CHUNKS).
     """
-    # Parse paper_ids (accept JSON array or comma-separated)
-    if isinstance(paper_ids, list):
-        ids = paper_ids
-    elif paper_ids.strip().startswith("["):
+    # Parse paper_ids (accept JSON array string or comma-separated)
+    if paper_ids.strip().startswith("["):
         try:
             ids = json.loads(paper_ids)
         except json.JSONDecodeError:
@@ -214,8 +229,8 @@ def _retrieve_chunks(
     if not ids:
         return "retrieve_chunks error: No paper_ids provided. Use search_entity or get_paper_subgraph first to find relevant paper IDs."
 
-    kg = _get_kg()
-    result = kg.retrieve_chunks(ids, query, top_k)
+    vs = _get_vs()
+    result = vs.search(query, top_k, where={"paper_id": {"$in": ids}})
 
     if "error" in result:
         return f"retrieve_chunks error: {result['error']}"
@@ -247,6 +262,11 @@ def create_kg_tools() -> ToolRegistry:
 
     These should be merged into the main ToolRegistry in main.py / ui/app.py.
     """
+    # Eager init: load stores at startup, not on first tool call
+    global _gs, _vs
+    if _gs is None or _vs is None:
+        _gs, _vs = _init_stores()
+
     registry = ToolRegistry()
 
     registry.register(
