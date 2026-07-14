@@ -77,6 +77,12 @@ KG_MAX_HOPS = 2  # 图谱检索最大跳数
 KG_MAX_NODES = 20  # 子图返回最大节点数
 KG_MAX_CHUNKS = 5  # RetrieveChunks 最大返回 Chunk 数
 
+# -- BM25 Hybrid Search --
+BM25_ENABLED = os.getenv("BM25_ENABLED", "true").lower() == "true"  # 是否启用 BM25
+BM25_ALPHA = float(os.getenv("BM25_ALPHA", "0.5"))  # α: BM25权重 (1-α为向量权重), 0=纯向量, 1=纯BM25
+BM25_K1 = float(os.getenv("BM25_K1", "1.5"))  # BM25 参数 k1 (词频饱和度)
+BM25_B = float(os.getenv("BM25_B", "0.75"))  # BM25 参数 b (文档长度归一化)
+
 # -- Error recovery --
 DEFAULT_MAX_TOKENS = 8000
 ESCALATED_MAX_TOKENS = 16000
