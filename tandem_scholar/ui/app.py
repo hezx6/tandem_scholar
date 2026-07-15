@@ -13,10 +13,12 @@ import os
 import re
 import sys
 from datetime import datetime
+from pathlib import Path
 
 # Ensure project root is on sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+import openai
 import chainlit as cl
 
 from tandem_scholar.config import CLOUD_MODEL, WORKDIR
@@ -45,7 +47,7 @@ from tandem_scholar.tools.academic_tools import create_academic_tools
 from tandem_scholar.tools.base_tools import create_base_tools
 from tandem_scholar.tools.kg_tools import create_kg_tools
 from tandem_scholar.collaboration.subagent import run_subagent
-from tandem_scholar.core.model_router import ModelRouter
+from tandem_scholar.core.model_router import ModelRouter, RouteDecision
 from tandem_scholar.core.hooks import on_model_select
 
 # ---------------------------------------------------------------------------
@@ -63,7 +65,7 @@ WORKING = WorkingMemory()
 # -- Auto-refresh manuscript memory after writes to tex/bib files --
 def _on_file_write(block, output: str) -> None:
     """PostToolUse hook: refresh manuscript cache + record edit in working memory."""
-    if block.name in ("write_file", "edit_file"):
+    if block.name in ("write_file", "edit_file", "replace_lines", "replace_between_anchors"):
         path = block.input.get("path", block.input.get("filePath", ""))
         MANUSCRIPT_MEMORY.on_file_write(path)
         # Record edit in working memory
@@ -95,8 +97,8 @@ def _register_all_tools():
     TOOLS.register(
         name="load_skill",
         description="Load specialized knowledge by name.",
-        parameters={"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
-        handler=lambda name: SKILLS.load(name),
+        parameters={"type": "object", "properties": {"skill_name": {"type": "string", "description": "Name of the skill to load"}}, "required": ["skill_name"]},
+        handler=lambda skill_name: SKILLS.load(skill_name),
     )
     TOOLS.register(
         name="task_create",
@@ -177,6 +179,12 @@ def _register_all_tools():
         name="memory_append", description="Append to memory.", parameters={"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}, handler=lambda text: EXPERIENTIAL.append_conversation_memory(text)
     )
     TOOLS.register(name="refresh_memory", description="Re-scan manuscript tex/bib.", parameters={"type": "object", "properties": {}}, handler=lambda: MANUSCRIPT_MEMORY.refresh())
+    TOOLS.register(
+        name="get_manuscript_summary",
+        description="Get structured manuscript summary (sections, figures, bibliography). Call when you need to know paper structure.",
+        parameters={"type": "object", "properties": {}},
+        handler=lambda: MANUSCRIPT_MEMORY.context_section(),
+    )
     TOOLS.register(
         name="compile_latex",
         description="Compile LaTeX (pdflatex→bibtex→pdflatex×2).",
@@ -280,136 +288,83 @@ def _compile_latex_wrapper(main_file: str, output_dir: str = "") -> str:
 # System prompt
 # ---------------------------------------------------------------------------
 def assemble_system_prompt():
+    """
+    Assemble the static system prompt.
+
+    Dynamic state (Manuscript Memory, KG Schema) is NOT included here.
+    Manuscript Memory is injected via _before_llm_hook on round 1.
+    KG tools (search_entity, explore_relation) let the agent discover entities on demand.
+    """
     sections = [
         "# Identity",
         f"You are Tandem Scholar, an AI academic research & writing assistant.",
         f"Working directory: {WORKDIR}",
         "",
-        "You specialize in: literature review, method comparison, paper drafting,",
+        "You write in formal academic English and ground all claims in retrieved evidence.",
+        "Specialties: literature review, method comparison, paper drafting,",
         "citation management, and knowledge-graph-assisted research synthesis.",
-        "",
-        "You write in formal academic English.",
-        "You always ground claims in retrieved evidence — never fabricate.",
     ]
 
-    # ── Skills & Tools ──
+    # ── Skills vs Tools ──
     sections.extend(
         [
             "",
-            "## Skills vs Tools",
-            "- **Skills**: Domain workflows (e.g., literature review, paper outline). ",
-            "  Call `load_skill` to load detailed step-by-step instructions before executing.",
-            "- **Tools**: Atomic actions (search, read, write, KG query). ",
-            "  Always available via the API `tools` parameter.",
-            "- **Rule**: For complex multi-step tasks, load the relevant skill FIRST, ",
-            "  then use tools to execute each step.",
+            "## Skills & Tools",
+            "- **Skills** (domain workflows): Call `load_skill` FIRST for complex multi-step tasks.",
+            "- **Tools** (atomic actions): Always available via the API `tools` parameter.",
             "",
             "### Available Skills",
             SKILLS.descriptions,
-            "",
-            "### Available Tools",
-            "Passed via the API's `tools` parameter — always available without loading.",
         ]
     )
 
-    # ── Task Management ──
+    # ── Operational Rules (merged: File Ops + Task Mgmt + Specific Rules) ──
     sections.extend(
         [
             "",
-            "## Task Management",
-            "- **task_create / task_update / task_list**: For multi-section paper planning. ",
-            "  Use when writing a full paper or a long document with multiple parts.",
-            "- **TodoWrite**: For short, in-conversation checklists (3–8 items). ",
-            "  Use for quick within-turn plans, not persistent projects.",
-            "- **Rule**: Do NOT mix the two systems in one session.",
-        ]
-    )
-
-    # ── File Operations ──
-    sections.extend(
-        [
+            "## Operational Rules",
             "",
-            "## File Operations",
-            "- Do NOT read entire documents unless the user explicitly asks.",
-            "- Use `read_file` with line ranges to read only the sections you need.",
-            "- Before modifying, re-read the target section to avoid overwriting recent edits.",
-            "- When writing, preserve existing formatting (markdown headers, LaTeX, etc.).",
+            "### File Operations",
+            "- Use `read_file` with line ranges; never read entire documents unless asked.",
+            "- Re-read target sections before editing to avoid overwriting recent changes.",
+            "- Preserve existing formatting (markdown headers, LaTeX syntax).",
+            "",
+            "### Task Management",
+            "- **task_create / task_update / task_list**: For papers with 3+ sections (persistent).",
+            "- **TodoWrite**: For short single-turn checklists (3–8 items, in-conversation only).",
+            "- Do NOT mix the two systems in one session.",
+            "",
+            "### Specific Rules",
+            "1. When comparing methods, check manuscript & ref.bib FIRST for existing citations.",
+            "2. Read manuscript sections (via line ranges) before external searches.",
+            "3. NEVER use `search_papers` when you have a precise paper_id from ref.bib.",
+            "4. After reading any file, note what you learned in memory to avoid re-reading.",
         ]
     )
 
-    # ── Manuscript State ──
-    manuscript_ctx = MANUSCRIPT_MEMORY.context_section()
-    if manuscript_ctx:
-        sections.extend(["", "## Manuscript State", manuscript_ctx])
-
-    # ── Working Memory ──
-    working_ctx = WORKING.context_section()
-    if working_ctx:
-        sections.extend(["", working_ctx])
-
-    # ── Experiential Memory ──
-    experiential_ctx = EXPERIENTIAL.context_section()
-    if experiential_ctx:
-        sections.extend(["", experiential_ctx])
-
-    # ── KG Memory ──
-    try:
-        from tandem_scholar.memory.forms.planar_memory import GraphStore
-
-        gs = GraphStore()
-        gs.connect()
-        kg_summary = gs.schema_summary()
-        if kg_summary:
-            sections.extend(["", "## Knowledge Graph Schema", kg_summary])
-    except Exception:
-        pass
-
-    # ── GraphRAG Strategy ──
+    # ── GraphRAG Strategy (compressed from original tutorial-style table) ──
     sections.extend(
         [
             "",
             "## GraphRAG Retrieval Strategy",
-            "",
-            "### Step 1: Classify your intent",
-            "",
-            "| Intent | Primary Strategy | Tool | Fallback |",
-            "|--------|------------------|------|----------|",
-            "| Explain a concept/method | Entity lookup → KG | `search_entity` | `retrieve_chunks` |",
-            "| Compare 2+ methods | Relation traversal → subgraph | `explore_relation` | `retrieve_chunks` |",
-            "| Summarize a single paper | Paper subgraph | `get_paper_subgraph` | `retrieve_chunks` |",
-            "| Write a literature survey | Multi-entity subgraph | `search_entity` → `explore_relation` loop | `retrieve_chunks` |",
-            "| Need exact quote / number / formula | KG → paper IDs → vector | `retrieve_chunks` | — |",
-            "| Verify a claim across papers | Cross-paper relation | `explore_relation` | `retrieve_chunks` |",
-            "",
-            "### Step 2: Chain tools when needed",
-            "Typical chains:",
-            "``",
-            "# Understand a method's full context:",
-            "search_entity('DistServe') → explore_relation('DistServe') → retrieve_chunks(paper_id='DistServe', query='scheduling algorithm details')",
-            "",
-            "# Write a survey on LLM serving:",
-            "search_entity('LLM serving') → [for each entity] explore_relation(entity) → retrieve_chunks for key findings",
-            "``",
-            "",
-            "### Principle",
-            "**Structure first, evidence on demand.**",
-            "- Use KG tools (`search_entity`, `explore_relation`, `get_paper_subgraph`) for overview & relationships.",
-            "- Use `retrieve_chunks` ONLY when you need precise numbers, quotes, or details the graph lacks.",
-            "- After KG retrieval, you usually have enough context to write. Don't over-retrieve.",
+            "- **Structure first, evidence on demand**: Use KG tools (`search_entity`, `explore_relation`,",
+            "  `get_paper_subgraph`) for overview/relationships. Use `retrieve_chunks` ONLY for exact numbers/quotes.",
+            "- **Tool chain**: `search_entity` → `explore_relation` → `retrieve_chunks`.",
+            "- **Fallback**: If KG fails, fall back to `retrieve_chunks` (vector-only RAG).",
         ]
     )
 
-    # ── Academic Writing Standards ──
+    # ── Academic Writing Rules (consolidated, no duplication) ──
     sections.extend(
         [
             "",
             "## Academic Writing Rules",
-            '- **No fabrication**: Every citation must come from a retrieved source. If unsure, say "I couldn\'t find a source for this claim."',
-            "- **Citation format**: Use author-year (e.g., (Zhong et al., 2024)) unless the user specifies otherwise.",
-            '- **Hedging**: Use appropriate academic hedging ("may", "suggests", "is likely to") — avoid overclaiming.',
-            "- **Synthesis > Summary**: When reviewing literature, synthesize patterns and contrasts, don't just list paper-by-paper.",
-            "- **Structure first**: Outline before writing. Use `task_create` for multi-section documents.",
-            "- **Evidence grounding**: Any quantitative claim (performance numbers, comparisons) must cite a specific source.",
+            "- **No fabrication**: Every citation must come from a retrieved source.",
+            '  Say "no source found" if unsure.',
+            "- **Citation format**: Use author-year e.g. (Zhong et al., 2024).",
+            '- **Hedging**: Use "may", "suggests", "is likely to" — avoid overclaiming.',
+            "- **Synthesis > Summary**: Contrast patterns across papers; don't just list them.",
+            "- **Evidence grounding**: Quantitative claims must cite a specific retrieved source.",
         ]
     )
 
@@ -418,24 +373,20 @@ def assemble_system_prompt():
         [
             "",
             "## Error Handling",
-            "- If a tool call fails, retry once. If it fails again, inform the user and suggest alternatives.",
-            "- If KG is unavailable, fall back to `retrieve_chunks` (vector-only RAG).",
-            "- If no relevant evidence is found, say so explicitly — do NOT fill in with general knowledge.",
+            "- Retry failed tool calls once. If still failing, inform user and suggest alternatives.",
+            "- If no relevant evidence is found, state explicitly — do NOT fill in with general knowledge.",
         ]
     )
 
-    sections.extend(
-        [
-            "**Specific rules:**",
-            "1. When comparing methods A and B, FIRST check if both are already cited in the current manuscript. If yes, you have:",
-            "- The author's own description in Related Work",
-            "- Exact citation keys in ref.bib",
-            "- arXiv IDs / DOIs for direct fetch",
-            "2. When looking up a method mentioned in Manuscript Memory, read the manuscript section FIRST (use line ranges from Manuscript Memory index), then supplement with external sources only if needed.",
-            "3. NEVER use search_papers when you already have a precise paper_id from ref.bib. Direct fetch is faster, more precise, and costs less.",
-            "4. After reading any file section, briefly note what you learned in memory to avoid re-reading the same content.",
-        ]
-    )
+    # ── Working Memory (lightweight, only when active) ──
+    working_ctx = WORKING.context_section()
+    if working_ctx:
+        sections.extend(["", working_ctx])
+
+    # ── Experiential Memory (strategies only) ──
+    experiential_ctx = EXPERIENTIAL.context_section()
+    if experiential_ctx:
+        sections.extend(["", experiential_ctx])
 
     return "\n".join(sections)
 
@@ -467,13 +418,23 @@ async def on_message(message: cl.Message):
     msg = cl.Message(content="")
     await msg.send()
 
-    await _streaming_agent_loop(messages, msg, thinking_step)
+    try:
+        await _streaming_agent_loop(messages, msg, thinking_step)
+    except Exception as exc:
+        import traceback
 
-    # Mark thinking complete
-    thinking_step.name = "✅ Answer Complete"
-    thinking_step.type = "reasoning"
-    thinking_step.output = (thinking_step.output or "") + "\n\nDone."
-    await thinking_step.update()
+        print(f"[on_message] Agent loop crashed: {exc}")
+        traceback.print_exc()
+        await msg.stream_token(f"\n\n❌ **Agent 循环异常**: {exc}")
+        await msg.update()
+
+    # Mark thinking complete — only update output, don't change name/type
+    # (Step may already be in terminal state after repeated updates in the loop)
+    try:
+        thinking_step.output = (thinking_step.output or "") + "\n\nDone."
+        await thinking_step.update()
+    except Exception:
+        pass  # silently ignore if step is already finalized
 
     cl.user_session.set("messages", messages)
 
@@ -488,22 +449,34 @@ async def _streaming_agent_loop(messages: list, msg: cl.Message, thinking: cl.St
     max_tokens = 8000
     round_num = 0
     state = RecoveryState()
+    force_cloud = False  # once local fails, permanently use cloud
 
     for _ in range(max_iterations):
         round_num += 1
         print(f"\n============ Round {round_num} ================\n")
-        await _before_llm_hook(messages, thinking)
+        await _before_llm_hook(messages, thinking, round_num)
 
         tools, handlers = MCP.assemble_tool_pool(TOOLS.definitions, HANDLERS)
         system_prompt = assemble_system_prompt()
 
         # --- Model Router: decide which model to use ---
-        last_user_msg = ""
-        for m in reversed(messages):
-            if m["role"] == "user" and isinstance(m.get("content"), str):
-                last_user_msg = m["content"]
-                break
-        decision = ROUTER.route(message=last_user_msg, tool_names=list(TOOLS.tool_names))
+        if not force_cloud:
+            last_user_msg = ""
+            for m in reversed(messages):
+                if m["role"] == "user" and isinstance(m.get("content"), str):
+                    last_user_msg = m["content"]
+                    break
+            decision = ROUTER.route(message=last_user_msg, tool_names=list(TOOLS.tool_names))
+        else:
+            decision = RouteDecision(
+                provider="cloud",
+                model=CLOUD_MODEL,
+                tools_needed=True,
+                selected_tool="",
+                confidence=1.0,
+                reason="local model unavailable, forcing cloud",
+            )
+
         on_model_select(decision)
         _, active_model = ROUTER.get_client(decision)
 
@@ -514,7 +487,7 @@ async def _streaming_agent_loop(messages: list, msg: cl.Message, thinking: cl.St
 
         # Unified streaming call — text streams in real-time, tool calls collected
         try:
-            result = ROUTER.create(
+            result = await ROUTER.create(
                 decision,
                 model=active_model,
                 system=system_prompt,
@@ -525,7 +498,7 @@ async def _streaming_agent_loop(messages: list, msg: cl.Message, thinking: cl.St
 
             # Stream text chunks to frontend in real-time
             full_text = ""
-            for text in result:
+            async for text in result:
                 full_text += text
                 await msg.stream_token(text)
 
@@ -542,6 +515,18 @@ async def _streaming_agent_loop(messages: list, msg: cl.Message, thinking: cl.St
             final_message = type("obj", (), {"stop_reason": stop_reason, "content": content_blocks})()
         except Exception as exc:
             ROUTER.report_error(decision.provider)
+
+            # ── Local model connection failure → switch all future calls to cloud ──
+            if isinstance(exc, openai.APIConnectionError) and decision.provider == "local":
+                print(f"[Fallback] Local model connection failed. Switching to cloud ({CLOUD_MODEL}).")
+                force_cloud = True
+                continue
+
+            # ── Cloud also failed after local already dead → no model available ──
+            if force_cloud and decision.provider == "cloud":
+                await msg.stream_token("\n\n❌ **无可用模型**：本地模型连接失败，云端模型也无法调用。请检查网络或模型服务状态后重试。")
+                return
+
             # Reactive compact on prompt-too-long errors
             if is_prompt_too_long_error(exc) and not state.has_attempted_reactive_compact:
                 messages[:] = reactive_compact(messages)
@@ -669,10 +654,20 @@ def _truncate_tool_output(output: str, tool_use_id: str = "", max_chars: int = 3
     )
 
 
-async def _before_llm_hook(messages: list, thinking: cl.Step | None = None) -> None:
-    """Pre-LLM hook: cron injects, bg notifs, todo reminder, compaction."""
+async def _before_llm_hook(messages: list, thinking: cl.Step | None = None, round_num: int = 0) -> None:
+    """Pre-LLM hook: manuscript inject (r1), cron, bg notifs, todo, compaction."""
     global rounds_since_todo
     updates: list[str] = []
+
+    # ── Manuscript Memory: inject structured summary on round 1 ──
+    if round_num == 1:
+        manuscript_ctx = MANUSCRIPT_MEMORY.context_section()
+        if manuscript_ctx:
+            messages.insert(
+                -1,
+                {"role": "user", "content": f"<manuscript-summary>\n{manuscript_ctx}\n</manuscript-summary>"},
+            )
+            updates.append("📄 manuscript state loaded")
 
     for job in CRON.consume():
         messages.append({"role": "user", "content": f"[Scheduled] {job.prompt}"})
@@ -680,7 +675,10 @@ async def _before_llm_hook(messages: list, thinking: cl.Step | None = None) -> N
 
     notifs = BG.drain()
     if notifs:
-        notif_text = "\n".join(f"[bg:{n['task_id']}] {n['status']}: {n['result']}" for n in notifs)
+        truncated = notifs[:3]
+        notif_text = "\n".join(f"[bg:{n['task_id']}] {n['status']}: {n['result']}" for n in truncated)
+        if len(notifs) > 3:
+            notif_text += f"\n... ({len(notifs) - 3} more, use check_background to view)"
         messages.append({"role": "user", "content": f"<background-results>\n{notif_text}\n</background-results>"})
         updates.append(f"📬 bg: {len(notifs)} notification(s)")
 
@@ -688,7 +686,7 @@ async def _before_llm_hook(messages: list, thinking: cl.Step | None = None) -> N
         messages.append({"role": "user", "content": "<reminder>Update your todos with TodoWrite.</reminder>"})
         rounds_since_todo = 0
 
-    COMPACTION.before_llm(messages)
+    await COMPACTION.before_llm(messages)
 
     if updates and thinking:
         thinking.output = (thinking.output or "") + "\n" + "\n".join(updates)
@@ -700,6 +698,8 @@ def _step_icon(name: str) -> str:
         "read_file": "📖",
         "write_file": "✏️",
         "edit_file": "✂️",
+        "replace_lines": "📝",
+        "replace_between_anchors": "🔧",
         "bash": "💻",
         "task": "🤖",
         "compile_latex": "📄",
@@ -719,12 +719,18 @@ def _step_icon(name: str) -> str:
 
 def _step_detail(name: str, inputs: dict) -> str:
     """One-line summary of what the tool did."""
-    if name in ("read_file", "write_file", "edit_file"):
+    if name in ("read_file", "write_file", "edit_file", "replace_lines", "replace_between_anchors"):
         p = inputs.get("path", "")
-        s = inputs.get("startLine")
-        e = inputs.get("endLine")
+        s = inputs.get("startLine") or inputs.get("start_line", 0)
+        e = inputs.get("endLine") or inputs.get("end_line", 0)
+        if s and e:
+            return f"{p} L{s}-{e}"
         if s:
-            return f"{p} L{s}-{e or 'EOF'}"
+            return f"{p} L{s}-EOF"
+        if name == "replace_between_anchors":
+            ab = str(inputs.get("anchor_before", ""))[:30]
+            aa = str(inputs.get("anchor_after", ""))[:30]
+            return f"{p} [{ab}...{aa}]"
         return p
     if name == "bash":
         return str(inputs.get("command", ""))[:60]

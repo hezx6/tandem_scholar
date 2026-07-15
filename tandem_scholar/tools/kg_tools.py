@@ -1,24 +1,30 @@
 """
-KG Tools — GraphRAG atomic tools for the Agent Loop.
+KG Tools — GraphRAG + 独立检索工具集
 
-Four fine-grained tools that translate natural-language intents into
-KG queries. The Agent NEVER writes Cypher — all queries are encapsulated
-in GraphStore / VectorStore.
+工具分类：
+  ┌─ 图谱工具（结构化知识，不触发向量 RAG）
+  │   search_entity       → 实体寻址
+  │   explore_relation    → 关系推理
+  │   get_paper_subgraph  → 单篇综述
+  │
+  ├─ 独立检索工具（Agent 按需选用）
+  │   vector_search       → 纯语义检索
+  │   bm25_search         → 纯关键词检索
+  │   hybrid_search       → BM25+向量融合（α 可配）
+  │
+  └─ 上下文限定检索
+      retrieve_chunks     → KG 锁定 paper_ids → 向量取原文
 
-Tool-to-Intent mapping:
-  search_entity       → 实体寻址 (概念解释, NO vector RAG)
-  explore_relation    → 关系推理 (对比/溯源, NO vector RAG)
-  get_paper_subgraph  → 单篇综述 (局部结构, NO vector RAG)
-  retrieve_chunks     → 深度论证 (KG锁定→向量取原文, TOKEN-HEAVY)
-
-Design principle: "摘要优先，原文兜底"
-The first three tools return graph-structured summaries only.
-Only retrieve_chunks triggers expensive vector RAG.
+Design principle: "自由选择，无需分层"
+Agent 根据意图自主选择检索方式，不再硬编码降级链路。
 """
 
 from __future__ import annotations
 
 import json
+import urllib.request
+import urllib.parse
+import xml.etree.ElementTree as ET
 
 from tandem_scholar.config import KG_MAX_HOPS, KG_MAX_NODES, MAX_TOOL_OUTPUT
 from tandem_scholar.core.tool_dispatch import ToolRegistry
@@ -28,6 +34,10 @@ from tandem_scholar.memory.forms.planar_memory import GraphStore
 # Eager-initialized singletons (loaded once at startup, not on first tool call)
 _gs: GraphStore | None = None
 _vs: VectorStore | None = None
+
+# arXiv API
+_ARXIV_API_BASE = "http://export.arxiv.org/api/query"
+_ARXIV_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
 
 
 def _init_stores() -> tuple[GraphStore, VectorStore]:
@@ -56,7 +66,49 @@ def _get_vs() -> VectorStore:
 
 
 # ---------------------------------------------------------------------------
-# Tool handlers
+# 辅助：解析 paper_ids 参数（兼容 JSON 数组 / 逗号分隔 / None）
+# ---------------------------------------------------------------------------
+def _parse_paper_ids(paper_ids: str | None) -> list[str] | None:
+    """解析 paper_ids 字符串为列表，None 表示不限论文。"""
+    if not paper_ids or not paper_ids.strip():
+        return None
+    s = paper_ids.strip()
+    if s.startswith("["):
+        try:
+            return json.loads(s)
+        except json.JSONDecodeError:
+            return [p.strip() for p in s.strip("[]").split(",") if p.strip()]
+    return [p.strip() for p in s.split(",") if p.strip()]
+
+
+# ---------------------------------------------------------------------------
+# 辅助：格式化 chunks 输出
+# ---------------------------------------------------------------------------
+def _format_chunks(result: dict, query: str, method: str) -> str:
+    """将 VectorStore.search() 结果格式化为可读文本。"""
+    if "error" in result:
+        return f"{method} error: {result['error']}"
+
+    chunks = result.get("chunks", [])
+    if not chunks:
+        hint = result.get("hint", f"No matching chunks found.")
+        return f"{method}: {hint}"
+
+    method_label = {"vector_only": "🔬 Vector Search", "bm25_only": "🔑 BM25 Search"}.get(method, f"🔀 Hybrid Search")
+    lines = [
+        f'{method_label}: "{query}"',
+        f"   Source papers: {', '.join(result.get('source_papers', ['(all)']))}",
+        f"   Found: {len(chunks)} chunk(s)\n",
+    ]
+    for i, chunk in enumerate(chunks, 1):
+        lines.append(f"### Chunk {i} (paper: {chunk['paper_id']}, score: {chunk['score']})")
+        lines.append(chunk["text"])
+        lines.append("")
+    return "\n".join(lines)[:MAX_TOOL_OUTPUT]
+
+
+# ---------------------------------------------------------------------------
+# 工具: 图谱工具（不变）
 # ---------------------------------------------------------------------------
 
 
@@ -254,13 +306,145 @@ def _retrieve_chunks(
 
 
 # ---------------------------------------------------------------------------
+# 新工具: vector_search — 纯向量语义检索
+# ---------------------------------------------------------------------------
+def _vector_search(
+    query: str,
+    top_k: int = 3,
+    paper_ids: str | None = None,
+) -> str:
+    """
+    Pure vector semantic search (BGE embeddings). No BM25 involved.
+
+    Unlike retrieve_chunks, this does NOT require paper_ids.
+    Use for: open-ended semantic exploration of the paper corpus.
+    """
+    vs = _get_vs()
+    where = {"paper_id": {"$in": ids}} if (ids := _parse_paper_ids(paper_ids)) else None
+    result = vs.search(query, top_k=top_k, where=where, hybrid=False)
+    return _format_chunks(result, query, "vector_only")
+
+
+# ---------------------------------------------------------------------------
+# 新工具: bm25_search — 纯 BM25 关键词检索
+# ---------------------------------------------------------------------------
+def _bm25_search(
+    query: str,
+    top_k: int = 3,
+    paper_ids: str | None = None,
+) -> str:
+    """
+    Pure BM25 keyword search. No vector embeddings involved.
+
+    Excels at: exact name matching, abbreviations, formula references.
+    Use for: finding papers mentioning specific model names, datasets, metrics.
+    """
+    vs = _get_vs()
+    where = {"paper_id": {"$in": ids}} if (ids := _parse_paper_ids(paper_ids)) else None
+    # BM25 纯模式: hybrid=True, alpha=1.0
+    result = vs.search(query, top_k=top_k, where=where, hybrid=True, alpha=1.0)
+    return _format_chunks(result, query, "bm25_only")
+
+
+# ---------------------------------------------------------------------------
+# 新工具: hybrid_search — BM25+向量融合（α 可配）
+# ---------------------------------------------------------------------------
+def _hybrid_search(
+    query: str,
+    top_k: int = 3,
+    alpha: float = 0.5,
+    paper_ids: str | None = None,
+) -> str:
+    """
+    BM25 + Vector hybrid search with configurable alpha ratio.
+
+    alpha = 0.0  → pure vector (semantic)
+    alpha = 0.5  → balanced (default)
+    alpha = 1.0  → pure BM25 (keyword)
+
+    RRF (Reciprocal Rank Fusion) is used to merge results.
+    Use for: general-purpose retrieval where both semantics and keywords matter.
+    """
+    vs = _get_vs()
+    where = {"paper_id": {"$in": ids}} if (ids := _parse_paper_ids(paper_ids)) else None
+    result = vs.search(query, top_k=top_k, where=where, hybrid=True, alpha=alpha)
+    method = f"hybrid(α={alpha:.2f})"
+    return _format_chunks(result, query, method)
+
+
+# ---------------------------------------------------------------------------
+# 新工具: web_search — 外部学术 API 搜索
+# ---------------------------------------------------------------------------
+
+
+def _web_search(query: str, max_results: int = 10) -> str:
+    """
+    Search external academic databases. Currently supports arXiv.
+
+    Use when local corpus (KG + Vector DB) has no relevant results,
+    or for discovering new papers not yet indexed.
+    """
+    max_results = min(max_results, 20)
+
+    params = urllib.parse.urlencode(
+        {
+            "search_query": f"all:{query}",
+            "start": 0,
+            "max_results": max_results,
+            "sortBy": "relevance",
+            "sortOrder": "descending",
+        }
+    )
+    url = f"{_ARXIV_API_BASE}?{params}"
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "TandemScholar/1.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8")
+    except Exception as exc:
+        return f"web_search error: arXiv API request failed: {exc}"
+
+    root = ET.fromstring(raw)
+    papers = []
+    for entry in root.findall("atom:entry", _ARXIV_NS):
+        arxiv_id = entry.find("atom:id", _ARXIV_NS).text.split("/abs/")[-1]
+        title = " ".join((entry.find("atom:title", _ARXIV_NS).text or "").split())
+        abstract = " ".join((entry.find("atom:summary", _ARXIV_NS).text or "").split())
+        published = entry.find("atom:published", _ARXIV_NS).text[:10] if entry.find("atom:published", _ARXIV_NS) is not None else ""
+        authors = [a.find("atom:name", _ARXIV_NS).text for a in entry.findall("atom:author", _ARXIV_NS)]
+        papers.append(
+            {
+                "arxiv_id": arxiv_id,
+                "title": title,
+                "authors": authors,
+                "published": published,
+                "abstract": abstract[:1000],
+            }
+        )
+
+    if not papers:
+        return f"web_search: No results found on arXiv for: {query}"
+
+    lines = [f"🌐 Web search (arXiv): {query} ({len(papers)} found)", ""]
+    for i, p in enumerate(papers, 1):
+        authors_short = ", ".join(p["authors"][:3])
+        if len(p["authors"]) > 3:
+            authors_short += " et al."
+        lines.append(f"[{i}] {p['title']}")
+        lines.append(f"    arxiv:{p['arxiv_id']} | {p['published']} | {authors_short}")
+        lines.append(f"    {p['abstract'][:300]}..." if len(p.get("abstract", "")) > 300 else f"    {p['abstract']}")
+        lines.append("")
+    return "\n".join(lines)[:MAX_TOOL_OUTPUT]
+
+
+# ---------------------------------------------------------------------------
 # Tool Registry factory
 # ---------------------------------------------------------------------------
 def create_kg_tools() -> ToolRegistry:
     """
-    Build a ToolRegistry with the four GraphRAG tools.
+    Build a ToolRegistry with all retrieval tools.
 
-    These should be merged into the main ToolRegistry in main.py / ui/app.py.
+    Includes: 3 KG tools + 4 independent search tools + 1 context-limited tool.
     """
     # Eager init: load stores at startup, not on first tool call
     global _gs, _vs
@@ -372,6 +556,128 @@ def create_kg_tools() -> ToolRegistry:
             "required": ["paper_ids", "query"],
         },
         handler=_retrieve_chunks,
+    )
+
+    # ------------------------------------------------------------------
+    # 独立检索工具
+    # ------------------------------------------------------------------
+
+    registry.register(
+        name="vector_search",
+        description=(
+            "Pure vector semantic search (BGE embeddings). "
+            "Returns text chunks ranked by cosine similarity to the query. "
+            "Use for: open-ended semantic exploration when you DON'T have paper_ids yet. "
+            "Unlike retrieve_chunks, this does NOT require paper_ids — searches the whole corpus. "
+            "Use for: 'Find papers about speculative decoding' / 'What methods relate to KV-cache?'"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Natural language query",
+                },
+                "top_k": {
+                    "type": "integer",
+                    "description": "Max chunks to return (default 3, max 5)",
+                },
+                "paper_ids": {
+                    "type": "string",
+                    "description": "Optional: comma-separated or JSON array to filter (e.g. 'id1,id2' or '[\"id1\"]')",
+                },
+            },
+            "required": ["query"],
+        },
+        handler=_vector_search,
+    )
+
+    registry.register(
+        name="bm25_search",
+        description=(
+            "Pure BM25 keyword search. No vector embeddings involved. "
+            "Excels at: exact name matching, abbreviations, formula/model references. "
+            "Use when you need precise keyword hits (e.g., 'KV-cache', '3.2× throughput', 'LoRA'). "
+            "Use for: 'Papers that mention FlashAttention-2' / 'Exact name lookup'."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Keyword query (uses word-level token matching)",
+                },
+                "top_k": {
+                    "type": "integer",
+                    "description": "Max chunks to return (default 3, max 5)",
+                },
+                "paper_ids": {
+                    "type": "string",
+                    "description": "Optional: comma-separated or JSON array to filter",
+                },
+            },
+            "required": ["query"],
+        },
+        handler=_bm25_search,
+    )
+
+    registry.register(
+        name="hybrid_search",
+        description=(
+            "BM25 + Vector hybrid search with configurable alpha ratio. "
+            "alpha=0.0 → pure vector (semantic), alpha=0.5 → balanced, alpha=1.0 → pure BM25. "
+            "Uses RRF (Reciprocal Rank Fusion) to merge both result sets. "
+            "Best for: general-purpose academic search where both semantics and keywords matter."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Natural language query",
+                },
+                "top_k": {
+                    "type": "integer",
+                    "description": "Max chunks to return (default 3, max 5)",
+                },
+                "alpha": {
+                    "type": "number",
+                    "description": "BM25 weight: 0.0=pure vector, 0.5=balanced, 1.0=pure BM25",
+                },
+                "paper_ids": {
+                    "type": "string",
+                    "description": "Optional: comma-separated or JSON array to filter",
+                },
+            },
+            "required": ["query"],
+        },
+        handler=_hybrid_search,
+    )
+
+    registry.register(
+        name="web_search",
+        description=(
+            "Search external academic databases (arXiv) for papers. "
+            "Use when local corpus (KG + Vector DB) has no relevant results, "
+            "or for discovering NEW papers not yet indexed in the local database. "
+            "Returns titles, authors, abstracts, and arXiv IDs. "
+            "Use for: 'Find recent papers on speculative decoding' / 'Search arXiv for X'."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query (sent to arXiv API)",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Max results (default 10, max 20)",
+                },
+            },
+            "required": ["query"],
+        },
+        handler=_web_search,
     )
 
     return registry

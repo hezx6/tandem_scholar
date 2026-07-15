@@ -111,7 +111,9 @@ class ManuscriptMemory:
         lines = text.splitlines()
         result: dict = {
             "title": "",
+            "title_line": 0,
             "abstract": "",
+            "abstract_line": 0,
             "sections": [],
             "figures": [],
             "tables": [],
@@ -124,14 +126,17 @@ class ManuscriptMemory:
         title_match = re.search(r"\\title(?:\[[^\]]*\])?\s*\{((?:[^{}]|\{[^{}]*\})*)\}", text, re.DOTALL)
         if title_match:
             raw_title = title_match.group(1).strip()
-            # 2. 清除换行符和多余空格，与 abstract 的处理逻辑保持一致
             result["title"] = " ".join(raw_title.split())
+            result["title_line"] = text[: title_match.start()].count("\n") + 1
 
         # -- Abstract --
         abstract = _extract_env(text, "abstract")
         if abstract:
-            # collapse whitespace for compact storage
             result["abstract"] = " ".join(abstract.split())
+            # Find line number of \begin{abstract}
+            abs_match = re.search(r"\\begin\{abstract\*?\}", text)
+            if abs_match:
+                result["abstract_line"] = text[: abs_match.start()].count("\n") + 1
 
         # -- Sections --
         section_pattern = re.compile(r"\\(section|subsection|subsubsection)\*?\{(.+?)\}", re.DOTALL)
@@ -231,8 +236,13 @@ class ManuscriptMemory:
         for fname, info in self.state.get("tex_files", {}).items():
             parts.append(f"\n### `{fname}`")
 
+            if info.get("title"):
+                tl = info.get("title_line", 0)
+                parts.append(f"\n**Title** (L{tl}): {info['title']}")
+
             if info.get("abstract"):
-                parts.append(f"\n**Abstract**: {info['abstract']}")
+                al = info.get("abstract_line", 0)
+                parts.append(f"\n**Abstract** (L{al}): {info['abstract']}")
 
             secs = info.get("sections", [])
             if secs:

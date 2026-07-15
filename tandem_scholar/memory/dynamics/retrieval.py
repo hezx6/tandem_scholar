@@ -1,23 +1,11 @@
 """
-retrieval.py — 混合检索 + LLM Rerank
+retrieval.py — LLM Rerank 工具函数
 
-统一的三层降级检索策略 + LLM 重排序：
+注意：检索触发已从「固定分层降级」改为「Agent 自主选择工具」。
+Agent 现在直接调用 kg_tools.py 中的独立工具：
+  - vector_search / bm25_search / hybrid_search / web_search
 
-  Layer 1: 图谱检索 (GraphStore.search_entity)
-      ↓ miss
-  Layer 2: 向量检索 (VectorStore.search)
-      ↓ miss
-  Layer 3: 外部 API (arXiv/Semantic Scholar)
-
-所有命中结果经 LLM rerank 后返回最优排列。
-
-设计原则："图谱优先，向量兜底，API 保底，LLM 精选"
-
-Usage::
-
-    ret = RetrievalEngine()
-    result = ret.retrieve("What is the LoRA method?")
-    result = ret.retrieve("Compare DistServe and Splitwise", strategy="comparison")
+本模块仅保留 LLM rerank 工具函数，供 FactualMemory 等使用。
 """
 
 from __future__ import annotations
@@ -54,9 +42,11 @@ Output ONLY the JSON array, nothing else:"""
 
 class RetrievalEngine:
     """
-    混合检索引擎：三层降级 + LLM rerank。
+    检索引擎（工具函数集合）。
 
-    替代了原来 search-paper/SKILL.md 中的手动三层策略。
+    注意：Agent 不再通过此类的 retrieve() 进行固定分层检索。
+    请直接使用 kg_tools.py 中的独立工具：
+      vector_search / bm25_search / hybrid_search / web_search
     """
 
     def __init__(
@@ -98,110 +88,20 @@ class RetrievalEngine:
         rerank: bool = True,
     ) -> dict[str, Any]:
         """
-        统一的三层降级检索。
+        [DEPRECATED] 固定分层检索已被移除。
 
-        Parameters
-        ----------
-        query : str
-            自然语言查询。
-        vector_store : VectorStore | None
-        graph_store : GraphStore | None
-        hierarchical : HierarchicalSummary | None
-        top_k : int
-            最终返回的最大结果数。
-        strategy : str
-            检索策略：
-            - "auto": 自动选择（先图谱后向量）
-            - "graph_first": 仅图谱
-            - "vector_first": 仅向量
-            - "comparison": 对比模式（优先探索关系）
-        rerank : bool
-            是否启用 LLM rerank。
+        Agent 请直接使用 kg_tools.py 中的独立工具：
+          vector_search / bm25_search / hybrid_search / web_search
 
-        Returns
-        -------
-        dict
-            {
-                "query": str,
-                "results": [...],      # rerank 后的最终结果
-                "sources": [...],       # 命中的数据源
-                "layer_hit": int,       # 命中层级 (1/2/3)
-            }
+        保留此方法仅用于向后兼容，返回空结果。
         """
-        all_candidates: list[dict] = []
-        sources: list[str] = []
-        layer_hit = 0
-
-        # ── Layer 1: Graph ──
-        if strategy in ("auto", "graph_first", "comparison") and graph_store and graph_store.is_connected:
-            if strategy == "comparison":
-                # 尝试解析 "A vs B" 格式
-                parts = self._parse_comparison(query)
-                if parts:
-                    g_result = graph_store.explore_relation(parts[0], parts[1])
-                    if g_result.get("paths"):
-                        all_candidates.extend(self._graph_to_candidates(g_result))
-                        sources.append("graph(relation)")
-                        layer_hit = 1
-            else:
-                g_result = graph_store.search_entity(query, top_k=top_k)
-                if g_result.get("entities"):
-                    all_candidates.extend(self._entities_to_candidates(g_result))
-                    sources.append("graph(entity)")
-                    layer_hit = 1
-
-        # ── Layer 2: Vector ──
-        if (not all_candidates or strategy == "vector_first") and vector_store and vector_store.is_connected:
-            v_result = vector_store.search(query, top_k=top_k * 2)
-            chunks = v_result.get("chunks", [])
-            if chunks:
-                all_candidates.extend(
-                    {
-                        "source": "vector",
-                        "paper_id": c.get("paper_id", "?"),
-                        "text": c.get("text", ""),
-                        "score": c.get("score", 0),
-                    }
-                    for c in chunks
-                )
-                sources.append("vector")
-                if layer_hit == 0:
-                    layer_hit = 2
-
-        # ── Layer 3: Hierarchical ──
-        if not all_candidates and hierarchical:
-            h_result = hierarchical.search_key_points(query)
-            if h_result:
-                for h in h_result:
-                    for pt in h.get("matched_points", []):
-                        all_candidates.append(
-                            {
-                                "source": "hierarchical",
-                                "paper_id": h.get("paper_id", "?"),
-                                "title": h.get("title", ""),
-                                "text": pt,
-                                "score": 0.5,
-                            }
-                        )
-                sources.append("hierarchical")
-                if layer_hit == 0:
-                    layer_hit = 3
-
-        # ── Dedup by text ──
-        all_candidates = self._deduplicate(all_candidates)
-
-        # ── LLM Rerank ──
-        if rerank and len(all_candidates) > 1:
-            reranked = self._llm_rerank(query, all_candidates, top_k)
-        else:
-            reranked = all_candidates[:top_k]
-
         return {
             "query": query,
-            "results": reranked,
-            "sources": sources,
-            "layer_hit": layer_hit,
-            "total_candidates": len(all_candidates),
+            "results": [],
+            "sources": [],
+            "layer_hit": 0,
+            "total_candidates": 0,
+            "note": "DEPRECATED: Use kg_tools (vector_search/bm25_search/hybrid_search/web_search) instead.",
         }
 
     # ------------------------------------------------------------------

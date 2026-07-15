@@ -97,6 +97,88 @@ def run_edit(path: str, old_text: str, new_text: str, replace_all: bool = False)
         return f"Error: {exc}"
 
 
+# ---------------------------------------------------------------------------
+# New editing tools — line-based & anchor-based
+# ---------------------------------------------------------------------------
+def run_replace_lines(path: str, start_line: int, end_line: int, new_content: str) -> str:
+    """
+    Replace lines [start_line, end_line] (both inclusive, 1-based) with new_content.
+
+    Ideal for rewriting an entire paragraph, abstract, or algorithm block —
+    no need to copy the old text.
+    """
+    try:
+        fp = _safe_path(path)
+        lines = fp.read_text().splitlines()
+        total = len(lines)
+
+        if start_line < 1 or start_line > total:
+            return f"Error: start_line={start_line} out of range (file has {total} lines)"
+        if end_line < start_line:
+            return f"Error: end_line={end_line} < start_line={start_line}"
+        if end_line > total:
+            end_line = total  # clamp silently
+
+        # Replace the range (0-based indices)
+        before = lines[: start_line - 1]
+        after = lines[end_line:]  # end_line is inclusive, so slice from end_line
+        new_lines = new_content.splitlines() if new_content else []
+        result = before + new_lines + after
+
+        fp.write_text("\n".join(result))
+        old_len = end_line - start_line + 1
+        return f"Replaced lines {start_line}-{end_line} ({old_len} lines → {len(new_lines)} lines) in {path}"
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
+def run_replace_between_anchors(
+    path: str,
+    anchor_before: str,
+    anchor_after: str,
+    new_content: str,
+) -> str:
+    """
+    Replace text between two unique anchor strings with new_content.
+
+    The anchors MUST each appear exactly once in the file.
+    Anchors themselves are NOT replaced — only the content between them.
+    Ideal for small local edits (one sentence, one word) without line numbers.
+    """
+    try:
+        fp = _safe_path(path)
+        text = fp.read_text()
+
+        # Validate anchors
+        count_before = text.count(anchor_before)
+        count_after = text.count(anchor_after)
+        if count_before == 0:
+            return f"Error: anchor_before not found: {anchor_before[:40]}..."
+        if count_before > 1:
+            return f"Error: anchor_before appears {count_before} times (must be unique). Choose a longer anchor."
+        if count_after == 0:
+            return f"Error: anchor_after not found: {anchor_after[:40]}..."
+        if count_after > 1:
+            return f"Error: anchor_after appears {count_after} times (must be unique). Choose a longer anchor."
+
+        # Find anchor positions
+        pos_before = text.index(anchor_before)
+        pos_after = text.index(anchor_after, pos_before + len(anchor_before))
+        if pos_after < pos_before:
+            return "Error: anchor_after appears before anchor_before"
+
+        # Replace content between anchors
+        prefix = text[: pos_before + len(anchor_before)]
+        suffix = text[pos_after:]
+        replaced = text[pos_before + len(anchor_before) : pos_after]
+
+        result = prefix + new_content + suffix
+        fp.write_text(result)
+        return f"Replaced {len(replaced)} chars between anchors in {path} ({len(new_content)} chars inserted)"
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
 def run_glob(pattern: str) -> str:
     """Find files matching a glob pattern within the workspace."""
     import glob as g
@@ -180,6 +262,38 @@ def create_base_tools(todo: TodoManager | None = None) -> ToolRegistry:
     )
 
     registry.register(
+        name="replace_lines",
+        description="Replace lines [start_line, end_line] (inclusive, 1-based) with new content. For rewriting paragraphs, abstracts, or algorithm blocks without copying old text.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the file"},
+                "start_line": {"type": "integer", "description": "First line to replace (1-based, inclusive)"},
+                "end_line": {"type": "integer", "description": "Last line to replace (1-based, inclusive). Clamped to file end if beyond."},
+                "new_content": {"type": "string", "description": "Full replacement text (can be multiline)"},
+            },
+            "required": ["path", "start_line", "end_line", "new_content"],
+        },
+        handler=run_replace_lines,
+    )
+
+    registry.register(
+        name="replace_between_anchors",
+        description="Replace text between two unique anchor strings (anchors preserved). For small edits like one sentence or one word. Anchors must each appear exactly once.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the file"},
+                "anchor_before": {"type": "string", "description": "Unique text just BEFORE the region to replace. Must appear exactly once."},
+                "anchor_after": {"type": "string", "description": "Unique text just AFTER the region to replace. Must appear exactly once."},
+                "new_content": {"type": "string", "description": "Text to insert between the anchors"},
+            },
+            "required": ["path", "anchor_before", "anchor_after", "new_content"],
+        },
+        handler=run_replace_between_anchors,
+    )
+
+    registry.register(
         name="glob",
         description="Find files matching a glob pattern in the workspace.",
         parameters={
@@ -193,7 +307,7 @@ def create_base_tools(todo: TodoManager | None = None) -> ToolRegistry:
     # TodoWrite — always register; uses a no‑op when no TodoManager is provided
     registry.register(
         name="TodoWrite",
-        description="Update task list. Track progress on multi-step work.",
+        description="Update task list. Track progress on multi-step work. Only one task can be `in_progress` at a time.",
         parameters={
             "type": "object",
             "properties": {

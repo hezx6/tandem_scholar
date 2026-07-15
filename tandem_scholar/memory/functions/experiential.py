@@ -311,20 +311,16 @@ class ExperientialMemory:
     # ------------------------------------------------------------------
     # System-prompt injection
     # ------------------------------------------------------------------
-    def context_section(self, max_strategies: int = 5) -> str:
+    def context_section(self, max_strategies: int = 3) -> str:
         """
         返回经验记忆的精简摘要，用于 system prompt。
 
-        包含：会话记忆、最近案例数、关键策略。
+        仅包含：统计信息 + 关键策略。不再注入完整 MEMORY.md（Agent 通过
+        memory_read 工具按需获取）。
         """
         parts: list[str] = []
 
-        # Conversation memory (MEMORY.md) — always shown first
-        conv_mem = self.read_conversation_memory()
-        if conv_mem.strip():
-            parts.append(f"## Conversation Memory\n{conv_mem}")
-
-        # Stats
+        # Stats (compact, no full MEMORY.md)
         auto_cases = sum(1 for c in self._data["cases"] if c.get("source") == "auto")
         manual_cases = sum(1 for c in self._data["cases"] if c.get("source") == "manual")
         parts.append(f"## Experiential Memory\n" f"Cases: {auto_cases} auto + {manual_cases} manual | " f"Strategies: {len(self._data['strategies'])} | " f"Skills indexed: {len(self._data['skill_index'])}")

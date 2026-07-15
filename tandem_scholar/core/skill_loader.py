@@ -79,7 +79,11 @@ class SkillLoader:
         lines = []
         for name, skill in self.skills.items():
             desc = skill["meta"].get("description", "No description")
-            lines.append(f"  - {name}: {desc}")
+            # Truncate multi-line descriptions to first line, max 100 chars
+            first_line = desc.split("\n")[0].strip()
+            if len(first_line) > 100:
+                first_line = first_line[:97] + "..."
+            lines.append(f"  - {name}: {first_line}")
         return "\n".join(lines)
 
     # ------------------------------------------------------------------

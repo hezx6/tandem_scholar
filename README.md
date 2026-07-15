@@ -48,6 +48,8 @@
 
 ## 🚀 Quick Start
 
+### Installation
+
 ```bash
 # 1. Clone & enter
 git clone <repo> && cd tandem-scholar
@@ -57,12 +59,59 @@ uv sync
 
 # 3. Configure environment
 cp .env.example .env   # Edit with your API keys
+```
 
-# 4. Launch the web UI
+### Starting Dependencies
+
+```bash
+# 4. Start Neo4j (knowledge graph database)
+docker start neo4j
+
+# 5. (Optional) Start local LLM server for KG extraction
+docker start freellmapi-freellmapi-1
+```
+
+> 如果容器还不存在，首次创建：
+> ```bash
+> # Remove any existing container first
+> sudo docker rm -f neo4j
+>
+> # Password 自动从 .env 中读取
+> sudo docker run -d --name neo4j \
+>   -p 7474:7474 -p 7687:7687 \
+>   -e NEO4J_AUTH=neo4j/$(grep NEO4J_PASSWORD .env | cut -d= -f2) \
+>   -v /home/hzx/neo4j_data:/data \
+>   neo4j:5
+> ```
+
+### Launch Web UI
+
+```bash
+# 6. Start the Chainlit web interface
 python main.py
 ```
 
-**Prerequisites:**
+The web UI will be available at `http://localhost:8000` by default.
+
+### Building the GraphRAG Index
+
+Before using KG-powered features, build the vector database and knowledge graph from your paper collection:
+
+```bash
+# 5. Place your PDFs in the input directory
+cp /path/to/papers/*.pdf paper_kg/paper_pdf/
+
+# 6. Parse PDFs → Markdown (using MinerU)
+mineru -p paper_kg/paper_pdf/ -o paper_kg/paper_md/
+
+# 7. Build ChromaDB vector store + Neo4j knowledge graph
+python paper_kg/build_kg_vec_offline.py
+```
+
+> The build script handles: text chunking (500-word sliding window), BGE embedding → ChromaDB, LLM-based entity/relation extraction → Neo4j.
+
+### Prerequisites
+
 - Python 3.11+
 - Neo4j database (for Knowledge Graph)
 - Local LLM server (optional, for KG extraction)

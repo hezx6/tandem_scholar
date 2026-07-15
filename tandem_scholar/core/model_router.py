@@ -30,7 +30,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from openai import OpenAI
+from openai import OpenAI, AsyncOpenAI
 
 from tandem_scholar.config import (
     CLOUD_BASE_URL,
@@ -274,6 +274,9 @@ class StreamResult:
     Yields text chunks for real-time frontend display.  After the generator
     is exhausted, ``.tool_calls`` and ``.stop_reason`` are available.
 
+    Supports both sync (``for chunk in result``) and async
+    (``async for chunk in result``) iteration.
+
     Attributes
     ----------
     tool_calls : list[dict]
@@ -283,10 +286,10 @@ class StreamResult:
         ``"end_turn"``, ``"tool_use"``, or ``"max_tokens"``.
     """
 
-    __slots__ = ("_gen", "_tool_call_map", "_stop_reason_holder")
+    __slots__ = ("_agen", "_tool_call_map", "_stop_reason_holder")
 
-    def __init__(self, gen, tool_call_map: dict, stop_reason_holder: list):
-        self._gen = gen
+    def __init__(self, agen, tool_call_map: dict, stop_reason_holder: list):
+        self._agen = agen
         self._tool_call_map = tool_call_map
         self._stop_reason_holder = stop_reason_holder
 
@@ -314,11 +317,17 @@ class StreamResult:
     def stop_reason(self) -> str:
         return self._stop_reason_holder[0]
 
+    def __aiter__(self):
+        return self._agen.__aiter__()
+
+    async def __anext__(self):
+        return await self._agen.__anext__()
+
     def __iter__(self):
-        return self._gen.__iter__()
+        raise RuntimeError("StreamResult must be used with 'async for', not 'for'")
 
     def __next__(self):
-        return self._gen.__next__()
+        raise RuntimeError("StreamResult must be used with 'async for', not 'for'")
 
 
 class ModelRouter:
@@ -336,8 +345,13 @@ class ModelRouter:
     def __init__(self) -> None:
         # Cloud client (OpenAI-compatible, e.g. DeepSeek)
         self.cloud_client: Any = None
+        self.async_cloud_client: Any = None
         if CLOUD_API_KEY:
             self.cloud_client = OpenAI(
+                base_url=CLOUD_BASE_URL,
+                api_key=CLOUD_API_KEY,
+            )
+            self.async_cloud_client = AsyncOpenAI(
                 base_url=CLOUD_BASE_URL,
                 api_key=CLOUD_API_KEY,
             )
@@ -347,9 +361,14 @@ class ModelRouter:
         self.local_model = LOCAL_MODEL
         self.local_api_key = LOCAL_API_KEY
         self.local_client: Any = None
+        self.async_local_client: Any = None
         if self.local_base_url:
             try:
                 self.local_client = OpenAI(
+                    base_url=self.local_base_url,
+                    api_key=self.local_api_key,
+                )
+                self.async_local_client = AsyncOpenAI(
                     base_url=self.local_base_url,
                     api_key=self.local_api_key,
                 )
@@ -555,23 +574,25 @@ class ModelRouter:
         return converted
 
     # ------------------------------------------------------------------
-    def create(self, decision: RouteDecision, **kwargs):
+    async def create(self, decision: RouteDecision, **kwargs):
         """
-        Unified streaming call — ALWAYS streams text for real-time frontend output.
+        Async unified streaming call — non-blocking, for use in Chainlit.
 
-        Returns a StreamResult that is iterable (yields text chunks) and exposes
-        .tool_calls (populated after iteration) and .stop_reason.
+        Returns a StreamResult that is async-iterable (yields text chunks)
+        and exposes .tool_calls (populated after iteration) and .stop_reason.
 
         Usage::
 
-            result = router.create(decision, model=..., messages=..., tools=...)
-            for text_chunk in result:
+            result = await router.create(decision, model=..., messages=..., tools=...)
+            async for text_chunk in result:
                 await msg.stream_token(text_chunk)
             # After iteration, tool_calls and stop_reason are available:
             if result.tool_calls:
                 ...  # handle tool calls
         """
-        client = self.cloud_client if decision.provider == "cloud" else self.local_client
+        async_client = self.async_cloud_client if decision.provider == "cloud" else self.async_local_client
+        if async_client is None:
+            raise RuntimeError(f"No async client available for provider '{decision.provider}'")
         model = decision.model
 
         msgs = kwargs.get("messages", [])
@@ -612,15 +633,15 @@ class ModelRouter:
         # ── DEBUG: model input ──────────────────────────────────────────
         _debug_input(openai_kwargs)
 
-        stream = client.chat.completions.create(**openai_kwargs)
+        stream = await async_client.chat.completions.create(**openai_kwargs)
 
         # Shared mutable state: tool-call accumulator + stop reason
         _tool_call_map: dict[int, dict] = {}  # index → {id, name, arguments}
         _stop_reason: list[str] = ["end_turn"]
 
-        def _generator():
+        async def _async_generator():
             accumulated_text: list[str] = []
-            for chunk in stream:
+            async for chunk in stream:
                 choices = chunk.choices
                 if not choices:
                     continue
@@ -659,8 +680,8 @@ class ModelRouter:
             # ── DEBUG: model output (after stream exhausted) ─────────────
             _debug_output(accumulated_text, _tool_call_map, _stop_reason[0])
 
-        gen = _generator()
-        return StreamResult(gen, _tool_call_map, _stop_reason)
+        agen = _async_generator()
+        return StreamResult(agen, _tool_call_map, _stop_reason)
 
     # ------------------------------------------------------------------
     def report_error(self, provider: str) -> None:

@@ -14,6 +14,7 @@ Derived from: s06_context_compact.py (learn-claude-code)
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -463,9 +464,9 @@ class CompactionManager:
         self._auto_compact_count = 0
         self._circuit_open = False
 
-    def before_llm(self, messages: list) -> None:
-        """Run full compaction pipeline with circuit breaker."""
-        # Run budget → snip → micro first (always safe)
+    async def before_llm(self, messages: list) -> None:
+        """Run full compaction pipeline with circuit breaker (async-safe)."""
+        # Run budget → snip → micro first (always safe, non-blocking)
         tool_result_budget(messages)
         messages[:] = snip_compact(messages)
         micro_compact(messages)
@@ -482,7 +483,8 @@ class CompactionManager:
                 self._circuit_open = True
                 print(f"  \033[31m[circuit breaker] TRIPPED after " f"{self._auto_compact_count} consecutive auto-compacts. " f"Auto-compact disabled for remainder of session.\033[0m")
 
-            messages[:] = auto_compact(messages, focus=self.focus)
+            # Offload the blocking OpenAI call to a thread to avoid blocking the event loop
+            messages[:] = await asyncio.to_thread(auto_compact, messages, focus=self.focus)
         else:
             # Context is healthy — reset circuit
             if self._auto_compact_count > 0:
