@@ -54,6 +54,7 @@ from tandem_scholar.core.hooks import on_model_select
 # Shared state (same as main.py)
 # ---------------------------------------------------------------------------
 ROUTER = ModelRouter()
+ROUTER.enable_preference_collection()  # Phase 2: 启动偏好数据收集
 TODO = TodoManager()
 SKILLS = SkillLoader()
 TASK_MGR = TaskManager()
@@ -554,6 +555,11 @@ async def _streaming_agent_loop(messages: list, msg: cl.Message, thinking: cl.St
         # No tool calls — agent is done
         if final_message.stop_reason != "tool_use":
             trigger_hooks("Stop", messages)
+            # Phase 2: 记录用户隐式接受（无编辑/重新生成 = 路由正确）
+            ROUTER.record_outcome(
+                prompt=last_user_msg or "",
+                was_accepted=True,
+            )
             return
 
         # Build compact tool summary
@@ -604,9 +610,8 @@ async def _streaming_agent_loop(messages: list, msg: cl.Message, thinking: cl.St
             thinking.output = (thinking.output or "") + "\n\n" + tool_lines
             await thinking.update()
 
-            # Show tools as ONE compact step
-            async with cl.Step(name=f"Round {round_num} — Used {len(tool_calls)} tools", type="step") as tool_step:
-                tool_step.output = "\n".join(lines) if len(lines) <= 10 else "\n".join(lines[:10]) + f"\n\n... and {len(lines) - 10} more"
+            # Show tools inline in the current message (no collapsible step)
+            await msg.stream_token(f"\n\n---\n**Round {round_num} — {len(tool_calls)} tools used**\n{tool_lines}")
 
             # Start a fresh message for next round's LLM response
             msg = cl.Message(content="")

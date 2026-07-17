@@ -1,20 +1,21 @@
 """
 Model Router — adaptive local/cloud model selection with smart routing.
 
-Architecture:
+Architecture (powered by tandem_scholar.routing — adapted from RouteLLM)::
+
                     User Input
                         │
                         ▼
                ┌─────────────────┐
-               │   ModelRouter    │  ← local model decides
-               │   .route()       │
-               └────────┬────────┘
+               │   ModelRouter    │  ← wraps routing.Controller
+               │   .route()       │     with CascadeRouter
+               └────────┬────────┘     (keyword + LLM judge)
                         │
              ┌──────────┴──────────┐
              ▼                     ▼
      ┌──────────────┐    ┌──────────────────┐
      │ Local Model   │    │  Cloud API        │
-     │ (OpenAI SDK)  │    │  (Anthropic SDK)  │
+     │ (OpenAI SDK)  │    │  (OpenAI SDK)     │
      └──────────────┘    └──────────────────┘
              │                     │
              └──────────┬──────────┘
@@ -25,25 +26,28 @@ Architecture:
 from __future__ import annotations
 
 import json
-import os
-import re
-from dataclasses import dataclass, field
 from typing import Any
 
 from openai import OpenAI, AsyncOpenAI
 
 from tandem_scholar.config import (
-    CLOUD_BASE_URL,
-    CLOUD_API_KEY,
     CLOUD_MODEL,
-    LOCAL_BASE_URL,
     LOCAL_MODEL,
-    LOCAL_API_KEY,
     LOCAL_TEMPERATURE,
     LOCAL_TOP_P,
     LOCAL_TOP_K,
     LOGS_DIR,
 )
+from tandem_scholar.routing import (
+    Controller as RoutingController,
+    RouteDecision,
+    RouterStats,
+    PreferenceStore,
+)
+
+# Re-export for backward compatibility
+__all__ = ["ModelRouter", "RouteDecision", "RouterStats", "StreamResult"]
+
 
 # ---------------------------------------------------------------------------
 # Log file helper — write debug logs to disk with timestamped filenames
@@ -80,83 +84,6 @@ def _log_to_file(content: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Routing decision
-# ---------------------------------------------------------------------------
-@dataclass
-class RouteDecision:
-    """Result of a routing decision."""
-
-    provider: str  # "local" | "cloud"
-    model: str  # actual model name
-    tools_needed: bool = True
-    selected_tool: str = ""
-    confidence: float = 0.5
-    reason: str = ""
-
-
-@dataclass
-class RouterStats:
-    """Usage statistics for UI display."""
-
-    local_calls: int = 0
-    cloud_calls: int = 0
-    local_errors: int = 0
-    cloud_errors: int = 0
-    last_provider: str = ""
-    last_model: str = ""
-
-
-# ---------------------------------------------------------------------------
-# Router prompt — small model judges whether to route to cloud & which tool
-# ---------------------------------------------------------------------------
-ROUTER_SYSTEM_PROMPT = """You are a routing judge for an AI academic writing agent.
-Your job is to decide three things:
-
-1. **model**: Which model should handle this?
-   - "local" — for simple reads, grep, editing existing content, basic Q&A
-   - "cloud" — for complex reasoning, writing new sections, language analysis, research
-
-2. **tools_needed**: Will tools be needed? (true/false)
-
-3. **selected_tool**: If tools are needed, which one is most appropriate?
-   Choose from: read_file, write_file, edit_file, grep_search, compile_latex, task_create,
-   refresh_memory, search_papers, None
-
-Output ONLY a JSON object with keys:
-{"model": "local|cloud", "tools_needed": bool, "selected_tool": "tool_name|None",
- "confidence": 0.0-1.0, "reason": "short reason"}"""
-
-
-# ---------------------------------------------------------------------------
-# Tool-name-based routing shortcuts
-# ---------------------------------------------------------------------------
-# These tools are always simple enough for local model
-_LOCAL_TOOLS = {
-    "read_file",
-    "grep_search",
-    "file_search",
-    "glob",
-    "list_teammates",
-    "task_list",
-    "task_get",
-    "check_inbox",
-    "list_crons",
-    "check_background",
-    "memory_read",
-}
-
-# These tools always need cloud reasoning
-_CLOUD_TOOLS = {
-    "task",  # subagent spawn
-    "task_create",  # requires understanding paper structure
-    "search_papers",
-    "compile_latex",
-    "spawn_teammate",
-    "broadcast",
-}
-
-
-# ---------------------------------------------------------------------------
 # DEBUG helpers — log model input / output for troubleshooting
 # ---------------------------------------------------------------------------
 # ANSI escape codes for terminal colors
@@ -184,9 +111,8 @@ def _debug_input(openai_kwargs: dict) -> None:
 
     # ── Compact summary for console ──
 
-    lines = [f"{_GREEN}{_SEP}{_RESET}"]
-
-    lines.append(f"{_GREEN}{_BOLD} === LLM  INPUT === {_RESET}")
+    lines = []
+    lines.append(f"{_GREEN}{_BOLD} =========== LLM  INPUT ========= {_RESET}")
     lines.append(f"  {_BOLD}messages:{_RESET}   {len(msgs)} total")
     for i, m in enumerate(msgs):
         role = m.get("role", "?")
@@ -207,9 +133,9 @@ def _debug_input(openai_kwargs: dict) -> None:
             preview += f"  🔧 [{tc_names}]"
         lines.append(f"    [{i}] {role_color}{role}{_RESET}: {preview}")
 
-    tool_names = ", ".join(t["function"]["name"] for t in tools) if tools else "(none)"
-    lines.append(f"  {_BOLD}tools:{_RESET}      {len(tools)} → {tool_names}")
-    lines.append(f"{_CYAN}{_BOLD}{_SEP}{_RESET}")
+    # tool_names = ", ".join(t["function"]["name"] for t in tools) if tools else "(none)"
+    # lines.append(f"  {_BOLD}tools:{_RESET}      {len(tools)} → {tool_names}")
+    lines.append(f"{_GREEN}{_BOLD} ================================== {_RESET}")
     print("\n".join(lines))
 
 
@@ -253,8 +179,8 @@ def _debug_output(
     # Color the stop_reason
     reason_color = _GREEN if stop_reason == "end_turn" else (_YELLOW if stop_reason == "tool_use" else _RED)
 
-    lines = [f"{_YELLOW}{_SEP}{_RESET}"]
-    lines.append(f"{_YELLOW}{_BOLD} === LLM  OUTPUT === {_RESET}")
+    lines = []
+    lines.append(f"{_YELLOW}{_BOLD} =========== LLM  OUTPUT ========= {_RESET}")
     lines.append(f"  {_BOLD}stop_reason:{_RESET} {reason_color}{stop_reason}{_RESET}")
     lines.append(f"  {_BOLD}text length:{_RESET} {len(full_text)} chars")
     lines.append(f"  {_BOLD}raw text:{_RESET}    {repr(full_text[:500])}{'...(truncated)' if len(full_text) > 500 else ''}")
@@ -263,7 +189,7 @@ def _debug_output(
         lines.extend(tool_summary)
     else:
         lines.append(f"    {_DIM}(none){_RESET}")
-    lines.append(f"{_YELLOW}{_BOLD}{_SEP}{_RESET}")
+    lines.append(f"{_YELLOW}{_BOLD}================================== {_RESET}")
     print("\n".join(lines))
 
 
@@ -332,84 +258,73 @@ class StreamResult:
 
 class ModelRouter:
     """
-    Routes between local (OpenAI-compatible) and cloud (Anthropic) models.
+    Routes between local (OpenAI-compatible) and cloud models.
+
+    Backed by ``tandem_scholar.routing.Controller`` with a ``CascadeRouter``
+    (keyword fast-path → LLM judge fallback).
 
     Usage::
 
         router = ModelRouter()
-        decision = router.route(messages, tool_names)
+        decision = router.route("帮我写摘要")
         client, model = router.get_client(decision)
-        response = client.messages.create(...)
     """
 
     def __init__(self) -> None:
-        # Cloud client (OpenAI-compatible, e.g. DeepSeek)
-        self.cloud_client: Any = None
-        self.async_cloud_client: Any = None
-        if CLOUD_API_KEY:
-            self.cloud_client = OpenAI(
-                base_url=CLOUD_BASE_URL,
-                api_key=CLOUD_API_KEY,
-            )
-            self.async_cloud_client = AsyncOpenAI(
-                base_url=CLOUD_BASE_URL,
-                api_key=CLOUD_API_KEY,
-            )
+        # Routing controller (RouteLLM-adapted)
+        self._controller = RoutingController(routers=["cascade"])
 
-        # Local client (OpenAI-compatible, e.g. vLLM / Ollama)
-        self.local_base_url = LOCAL_BASE_URL
-        self.local_model = LOCAL_MODEL
-        self.local_api_key = LOCAL_API_KEY
-        self.local_client: Any = None
-        self.async_local_client: Any = None
-        if self.local_base_url:
-            try:
-                self.local_client = OpenAI(
-                    base_url=self.local_base_url,
-                    api_key=self.local_api_key,
-                )
-                self.async_local_client = AsyncOpenAI(
-                    base_url=self.local_base_url,
-                    api_key=self.local_api_key,
-                )
-            except Exception:
-                pass
+        # Expose raw clients for memory modules that need them directly
+        self.cloud_client, _ = self._controller.get_client("cloud")
+        self.async_cloud_client, _ = self._controller.get_async_client("cloud")
+        self.local_client, self.local_model = self._controller.get_client("local")
+        self.async_local_client, _ = self._controller.get_async_client("local")
 
-        self.stats = RouterStats()
+        self.stats: RouterStats = self._controller.stats
         self._last_decision: RouteDecision | None = None
-
-    # ------------------------------------------------------------------
-    # 1. 新增：自然语言意图到工具的映射（关键词映射）
-    # ------------------------------------------------------------------
-    _INTENT_TO_TOOL_MAP = {
-        # 读取/查看类 -> 倾向于本地
-        "读": "read_file",
-        "查看": "read_file",
-        "打开": "read_file",
-        "显示": "read_file",
-        "摘要": "read_file",
-        "搜索": "grep_search",
-        "找": "grep_search",
-        "查找": "grep_search",
-        # 写入/编译类 -> 倾向于云端 (根据你的 _CLOUD_TOOLS 规则)
-        "写": "write_file",
-        "修改": "edit_file",
-        "搜索论文": "search_papers",
-        "调研": "search_papers",
-    }
 
     # ------------------------------------------------------------------
     @property
     def available(self) -> dict:
         """Which providers are available."""
-        return {
-            "cloud": self.cloud_client is not None,
-            "local": self.local_client is not None,
-        }
+        return self._controller.available
 
     @property
     def last_decision(self) -> RouteDecision | None:
         return self._last_decision
+
+    # ------------------------------------------------------------------
+    # Phase 2: 偏好数据收集
+    # ------------------------------------------------------------------
+    def enable_preference_collection(self, store: PreferenceStore | None = None) -> None:
+        """启用偏好数据收集（Phase 2 训练数据管线）。
+
+        Args:
+            store: 偏好存储器，为 None 则使用默认路径。
+        """
+        self._controller.enable_preference_collection(store)
+
+    def record_outcome(
+        self,
+        prompt: str,
+        was_accepted: bool = True,
+        was_regenerated: bool = False,
+        regenerated_provider: str = "",
+    ) -> None:
+        """记录路由结果（在用户交互完成后调用）。
+
+        使用最后一次路由决策的 provider 信息。
+        """
+        dec = self._last_decision
+        if dec is None:
+            return
+        self._controller.record_outcome(
+            prompt=prompt,
+            routed_provider=dec.provider,
+            was_accepted=was_accepted,
+            was_regenerated=was_regenerated,
+            regenerated_provider=regenerated_provider,
+        )
 
     # ------------------------------------------------------------------
     def route(
@@ -419,52 +334,30 @@ class ModelRouter:
     ) -> RouteDecision:
         """
         Decide which model should handle this message.
-
-        Priority:
-        1. 自然语言意图映射
-        2. 本地小模型判断
+        Delegates to ``routing.Controller.route_decision()``.
         """
-        tools = set(tool_names or [])
-
-        # --- Fast path: 自然语言意图映射 ---
-        for keyword, inferred_tool in self._INTENT_TO_TOOL_MAP.items():
-            if keyword in message:
-                if inferred_tool in _LOCAL_TOOLS:
-                    self._last_decision = RouteDecision(provider="local", model=self.local_model, tools_needed=True, selected_tool=inferred_tool, confidence=0.85, reason=f"intent keyword '{keyword}' mapped to local tool")
-                    self.stats.local_calls += 1
-                    self.stats.last_provider = "local"
-                    self.stats.last_model = self.local_model
-                    return self._last_decision
-                elif inferred_tool in _CLOUD_TOOLS:
-                    self._last_decision = RouteDecision(provider="cloud", model=CLOUD_MODEL, tools_needed=True, selected_tool=inferred_tool, confidence=0.85, reason=f"intent keyword '{keyword}' mapped to cloud tool")
-                    self.stats.cloud_calls += 1
-                    self.stats.last_provider = "cloud"
-                    self.stats.last_model = CLOUD_MODEL
-                    return self._last_decision
-
-        # --- No fast path → ask local model to judge ---
-        result = self._judge_with_local(message, tools)
-
-        if result.provider == "cloud":
-            self.stats.cloud_calls += 1
-        else:
-            self.stats.local_calls += 1
-
-        self._last_decision = result
-        return result
+        decision = self._controller.route_decision(
+            message=message,
+            tool_names=tool_names,
+            router_name="cascade",
+            threshold=0.5,
+        )
+        self._last_decision = decision
+        return decision
 
     # ------------------------------------------------------------------
     def get_client(self, decision: RouteDecision | None = None):
         """
         Return the appropriate (client, model_name) tuple.
 
-        For cloud → returns (Anthropic client, model_id)
-        For local → returns (OpenAI client, model_name)
+        For cloud → returns (cloud OpenAI client, cloud model id)
+        For local → returns (local OpenAI client, local model id)
         """
         dec = decision or self._last_decision
-        if dec and dec.provider == "cloud":
-            return self.cloud_client, dec.model
-        return self.local_client, self.local_model
+        if dec is None:
+            return self.cloud_client, CLOUD_MODEL
+        client, model_name = self._controller.get_client(dec.provider)
+        return client, dec.model or model_name
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -686,62 +579,4 @@ class ModelRouter:
     # ------------------------------------------------------------------
     def report_error(self, provider: str) -> None:
         """Mark an error for the given provider."""
-        if provider == "cloud":
-            self.stats.cloud_errors += 1
-        else:
-            self.stats.local_errors += 1
-
-    # ------------------------------------------------------------------
-    def _judge_with_local(self, message: str, available_tools: set) -> RouteDecision:
-        """Ask the local model to judge which provider to use"""
-        if not self.local_client:
-            raise RuntimeError("No local client available for routing judgment")
-
-        # 优化 Prompt，加入明确的 Few-shot 示例
-        user_prompt = f"""Message: {message}
-
-Examples:
-- "帮我总结一下这篇论文" -> {{"model": "local", "tools_needed": true, "selected_tool": "read_file", "confidence": 0.9, "reason": "simple read task"}}
-- "对比这两篇论文的创新点" -> {{"model": "cloud", "tools_needed": true, "selected_tool": "search_papers", "confidence": 0.9, "reason": "complex reasoning"}}
-Now, reason about which model should handle this message and output your decision as JSON like above, with keys: model (local/cloud), confidence (0.0-1.0), reason (short text)."""
-
-        try:
-            resp = self.local_client.chat.completions.create(
-                model=self.local_model,
-                messages=[
-                    {"role": "system", "content": ROUTER_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=1.0,
-                top_p=0.95,
-                top_k=64,
-                response_format={"type": "json_object"},  # 确保本地模型支持此参数
-            )
-            raw = resp.choices[0].message.content or "{}"
-            print(f"{_BOLD}[Router Judge] Raw local model response: {repr(raw)}")
-
-            # 核心修复：使用正则提取 JSON，防止小模型输出多余字符导致解析崩溃
-            json_match = re.search(r"\{.*\}", raw, re.DOTALL)
-            if json_match:
-                data = json.loads(json_match.group())
-            else:
-                raise ValueError("No JSON found in local model response")
-
-        except Exception as e:
-            # 核心修复：如果本地路由判断失败，默认走 LOCAL 尝试，而不是直接浪费 Cloud 额度
-            # 除非你的 local 模型连基本对话都做不到，那可以改回 cloud
-            print(f"[Router Warning] Local judge failed: {e}. Falling back to local by default.")
-            return RouteDecision(provider="local", model=self.local_model, tools_needed=False, confidence=0.3, reason="local judge error, trying local as fallback")
-
-        provider = data.get("model", "local")  # 默认改为 local
-        if provider == "local" and len(message) > 2000:
-            provider = "cloud"
-
-        return RouteDecision(
-            provider=provider if provider in ("local", "cloud") else "local",
-            model=self.local_model if provider == "local" else CLOUD_MODEL,
-            tools_needed=data.get("tools_needed", True),
-            selected_tool=data.get("selected_tool", ""),
-            confidence=data.get("confidence", 0.5),
-            reason=data.get("reason", "local judge"),
-        )
+        self._controller.report_error(provider)
