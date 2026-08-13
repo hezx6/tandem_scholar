@@ -11,7 +11,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 import torch
 
-load_dotenv(override=True)
+# 项目根目录 = config.py 的上两级（tandem_scholar/config.py → 项目根）。
+# 无论从哪个目录启动应用，都从这里加载 .env，避免依赖进程工作目录。
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_ROOT / ".env", override=True)
 
 # -- Workspace --
 WORKDIR = Path.cwd()
@@ -82,6 +85,7 @@ BM25_ENABLED = os.getenv("BM25_ENABLED", "true").lower() == "true"  # 是否启�
 BM25_ALPHA = float(os.getenv("BM25_ALPHA", "0.5"))  # α: BM25权重 (1-α为向量权重), 0=纯向量, 1=纯BM25
 BM25_K1 = float(os.getenv("BM25_K1", "1.5"))  # BM25 参数 k1 (词频饱和度)
 BM25_B = float(os.getenv("BM25_B", "0.75"))  # BM25 参数 b (文档长度归一化)
+RRF_CANDIDATE_POOL = 60  # RRF 融合候选池：向量/BM25 各取前 N 参与融合（越大越稳，召回更高）
 
 # -- Error recovery --
 DEFAULT_MAX_TOKENS = 8000

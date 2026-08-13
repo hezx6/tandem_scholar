@@ -34,6 +34,7 @@ from tandem_scholar.config import (
     DEVICE,
     EMBEDDING_MODEL_NAME,
     KG_MAX_CHUNKS,
+    RRF_CANDIDATE_POOL,
 )
 
 
@@ -195,8 +196,8 @@ class VectorStore:
 
         # ── 混合检索：向量 + BM25 → RRF 融合 ──
         try:
-            vec_results = self._vector_search_raw(query, top_k * 3, where)
-            bm25_results = self._bm25_search_raw(query, top_k * 3, where)
+            vec_results = self._vector_search_raw(query, RRF_CANDIDATE_POOL, where)
+            bm25_results = self._bm25_search_raw(query, RRF_CANDIDATE_POOL, where)
 
             # RRF 融合
             merged = self._rrf_fuse(vec_results, bm25_results, top_k, use_alpha)
@@ -330,7 +331,7 @@ class VectorStore:
         return items
 
     # ------------------------------------------------------------------
-    # 内部：RRF 融合
+    # 内部：RRF 融合（分数归一化 + RRF bonus）
     # ------------------------------------------------------------------
     def _rrf_fuse(
         self,
@@ -343,16 +344,17 @@ class VectorStore:
         RRF（Reciprocal Rank Fusion）+ 加权融合。
 
         对每个文档，计算:
-          score = α · BM25_rank_score + (1-α) · vec_score
+          score = α · BM25_norm + (1-α) · vec_norm + 0.1 · rrf_sum
 
-        其中 rank_score = 1 / (rank + 60) 为 RRF 常数。
+        实验结论（2026-08-13）：曾改为纯加权 RRF（只对排名操作），但在本数据集上
+        整体 MRR 不升反降（负收益题 q13/q40 的根源是向量对相关 chunk 无召回，
+        而非融合公式）。故恢复此「分数归一化 + RRF bonus」方案，保留更大的候选池。
         """
         fused: dict[str, dict] = {}
         k = 60  # RRF 常数
 
         for item in vec_items:
             cid = item["chunk_id"]
-            rrf_score = 1.0 / (item["rank"] + k)
             fused[cid] = {
                 "chunk_id": cid,
                 "paper_id": item["paper_id"],
@@ -360,15 +362,16 @@ class VectorStore:
                 "score": 0.0,
                 "vec_score": item["score"],
                 "bm25_score": 0.0,
-                "rrf_score": rrf_score,
+                "rrf_vec": 1.0 / (item["rank"] + k),
+                "rrf_bm25": 0.0,
             }
 
         for item in bm25_items:
             cid = item["chunk_id"]
-            rrf_score = 1.0 / (item["rank"] + k)
+            rrf_bm25 = 1.0 / (item["rank"] + k)
             if cid in fused:
                 fused[cid]["bm25_score"] = item["score"]
-                fused[cid]["rrf_score"] += rrf_score
+                fused[cid]["rrf_bm25"] = rrf_bm25
             else:
                 fused[cid] = {
                     "chunk_id": cid,
@@ -377,10 +380,11 @@ class VectorStore:
                     "score": 0.0,
                     "vec_score": 0.0,
                     "bm25_score": item["score"],
-                    "rrf_score": rrf_score,
+                    "rrf_vec": 0.0,
+                    "rrf_bm25": rrf_bm25,
                 }
 
-        # 融合打分: alpha * BM25_score (归一化) + (1-alpha) * vec_score + RRF bonus
+        # 融合打分: alpha * BM25_score (归一化) + (1-alpha) * vec_score + 0.1 * RRF
         max_vec = max((v["vec_score"] for v in fused.values()), default=1.0)
         max_bm25 = max((v["bm25_score"] for v in fused.values()), default=1.0)
         max_vec = max(max_vec, 1e-6)
@@ -389,8 +393,9 @@ class VectorStore:
         for cid, v in fused.items():
             norm_vec = v["vec_score"] / max_vec
             norm_bm25 = v["bm25_score"] / max_bm25
+            rrf_sum = v["rrf_vec"] + v["rrf_bm25"]
             # 综合分数 = α × BM25 + (1-α) × 向量 + 0.1 × RRF (辅助排序)
-            v["score"] = round(alpha * norm_bm25 + (1 - alpha) * norm_vec + 0.1 * v["rrf_score"], 4)
+            v["score"] = round(alpha * norm_bm25 + (1 - alpha) * norm_vec + 0.1 * rrf_sum, 4)
 
         # 按融合分数降序排列
         sorted_items = sorted(fused.values(), key=lambda x: x["score"], reverse=True)

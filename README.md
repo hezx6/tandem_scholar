@@ -412,8 +412,44 @@ Key environment variables in `.env`:
 | `NEO4J_PASSWORD` | — | Neo4j password |
 | `BM25_ALPHA` | `0.5` | Hybrid search ratio |
 | `EMBEDDING_MODEL` | `bge-large-en-v1.5` | Local embedding model path |
+| `ZOTERO_API_KEY` | — | Zotero API key (enables read-only Zotero MCP) |
+| `ZOTERO_LIBRARY_ID` | — | Zotero library ID (your User ID) |
+| `ZOTERO_LIBRARY_TYPE` | `user` | Library type: `user` or `group` |
 
 See `tandem_scholar/config.py` for all available options.
+
+### 🔌 Zotero MCP Integration
+
+Tandem Scholar connects to your Zotero library through the **Model Context
+Protocol** via [`zotero-mcp`](https://github.com/kujenga/zotero-mcp) — a
+read-only MCP server spawned as a `uvx` stdio subprocess.
+
+**1. Get your Zotero credentials** at <https://www.zotero.org/settings/keys>:
+
+- `ZOTERO_API_KEY` — create an API key
+- `ZOTERO_LIBRARY_ID` — your User ID (library ID)
+
+**2. Fill in `.env`:**
+
+```bash
+ZOTERO_API_KEY=your_api_key
+ZOTERO_LIBRARY_ID=1234567
+ZOTERO_LIBRARY_TYPE=user
+```
+
+**3. Restart the app.** On startup the agent auto-connects (in a background
+thread, non-blocking) and the following **read-only** tools become available
+to the agent under `mcp__zotero__*`:
+
+| Tool | Purpose |
+|------|---------|
+| `mcp__zotero__zotero_search_items` | Search your library by query |
+| `mcp__zotero__zotero_item_metadata` | Full metadata for an item |
+| `mcp__zotero__zotero_item_fulltext` | Full text (PDF) of an item |
+
+You can also trigger/reconnect manually by asking the agent to call
+`connect_mcp(name="zotero")`. Missing credentials or a failed server startup
+never block the app — the connection simply skips with a log message.
 
 ---
 

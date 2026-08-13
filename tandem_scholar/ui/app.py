@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -42,7 +43,7 @@ from tandem_scholar.memory.functions.working import WorkingMemory
 from tandem_scholar.core.skill_loader import SkillLoader
 from tandem_scholar.planning.task_system import TaskManager
 from tandem_scholar.planning.todo import TodoManager
-from tandem_scholar.plugins.mcp import MCPManager
+from tandem_scholar.plugins.mcp import MCPManager, MCPStdioClient
 from tandem_scholar.tools.academic_tools import create_academic_tools
 from tandem_scholar.tools.base_tools import create_base_tools
 from tandem_scholar.tools.kg_tools import create_kg_tools
@@ -80,6 +81,62 @@ BG = BackgroundManager()
 BUS = MessageBus()
 PROTOCOLS = ProtocolManager()
 MCP = MCPManager()
+
+
+# -- Zotero MCP auto-connect (read-only) --------------------------------
+# zotero-mcp (github.com/kujenga/zotero-mcp) only exposes read-only tools:
+#   zotero_search_items, zotero_item_metadata, zotero_item_fulltext
+ZOTERO_READ_ONLY_TOOLS = [
+    "zotero_search_items",
+    "zotero_item_metadata",
+    "zotero_item_fulltext",
+]
+
+
+def _autoconnect_zotero() -> str:
+    """Connect to the Zotero MCP server (zotero-mcp via uvx, stdio)."""
+    api_key = os.getenv("ZOTERO_API_KEY", "").strip()
+    library_id = os.getenv("ZOTERO_LIBRARY_ID", "").strip()
+    if not (api_key and library_id):
+        return "Zotero MCP: skipped — set ZOTERO_API_KEY and ZOTERO_LIBRARY_ID in .env to enable"
+    if "zotero" in MCP.server_names:
+        return "Zotero MCP: already connected"
+    env = {
+        "ZOTERO_API_KEY": api_key,
+        "ZOTERO_LIBRARY_ID": library_id,
+        "ZOTERO_LIBRARY_TYPE": os.getenv("ZOTERO_LIBRARY_TYPE", "user").strip(),
+    }
+    client = MCPStdioClient("zotero", command="uvx", args=["zotero-mcp@latest"], env=env)
+    try:
+        msg = client.start()
+    except Exception as exc:
+        return f"Zotero MCP: failed to start: {exc}"
+    MCP.connect("zotero", client, allowed_tools=ZOTERO_READ_ONLY_TOOLS)
+    return msg
+
+
+def _connect_mcp(name: str) -> str:
+    """Manual MCP connect entry point (exposed to the agent)."""
+    if name == "zotero":
+        return _autoconnect_zotero()
+    return f"MCP server '{name}': unknown server. Supported: 'zotero'."
+
+
+ZOTERO_MCP_STATUS = "connecting…"
+
+
+def _background_autoconnect_zotero() -> None:
+    """Start the Zotero MCP connection in a daemon thread (non-blocking)."""
+
+    def _run() -> None:
+        global ZOTERO_MCP_STATUS
+        ZOTERO_MCP_STATUS = _autoconnect_zotero()
+        print(f"\033[36m[mcp] {ZOTERO_MCP_STATUS}\033[0m")
+
+    threading.Thread(target=_run, name="zotero-mcp-autoconnect", daemon=True).start()
+
+
+_background_autoconnect_zotero()
 CRON = CronScheduler()
 TEAM = TeammateManager(BUS, TASK_MGR)
 COMPACTION = CompactionManager(focus="paper structure and key decisions")
@@ -243,9 +300,9 @@ def _register_all_tools():
     # ── MCP / Worktree ──
     TOOLS.register(
         name="connect_mcp",
-        description="Connect to an MCP server and discover its tools.",
+        description="Connect to an MCP server and discover its tools. Supported: 'zotero'.",
         parameters={"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
-        handler=lambda name: f"MCP server '{name}': use mcp_manager.connect() to register.",
+        handler=lambda name: _connect_mcp(name),
     )
     TOOLS.register(
         name="create_worktree",
