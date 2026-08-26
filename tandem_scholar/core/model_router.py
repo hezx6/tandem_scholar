@@ -26,6 +26,7 @@ Architecture (powered by tandem_scholar.routing — adapted from RouteLLM)::
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 from openai import OpenAI, AsyncOpenAI
@@ -37,6 +38,11 @@ from tandem_scholar.config import (
     LOCAL_TOP_P,
     LOCAL_TOP_K,
     LOGS_DIR,
+)
+from tandem_scholar.core.stream_metrics import (
+    StreamMetrics,
+    estimate_prompt_tokens,
+    estimate_tokens_from_chars,
 )
 from tandem_scholar.routing import (
     Controller as RoutingController,
@@ -212,12 +218,18 @@ class StreamResult:
         ``"end_turn"``, ``"tool_use"``, or ``"max_tokens"``.
     """
 
-    __slots__ = ("_agen", "_tool_call_map", "_stop_reason_holder")
+    __slots__ = ("_agen", "_tool_call_map", "_stop_reason_holder", "_metrics")
 
-    def __init__(self, agen, tool_call_map: dict, stop_reason_holder: list):
+    def __init__(self, agen, tool_call_map: dict, stop_reason_holder: list, metrics: StreamMetrics | None = None):
         self._agen = agen
         self._tool_call_map = tool_call_map
         self._stop_reason_holder = stop_reason_holder
+        self._metrics = metrics or StreamMetrics()
+
+    @property
+    def metrics(self) -> StreamMetrics:
+        """TTFT / TPOT / throughput for this call (populated after iteration)."""
+        return self._metrics
 
     @property
     def tool_calls(self) -> list[dict]:
@@ -526,55 +538,95 @@ class ModelRouter:
         # ── DEBUG: model input ──────────────────────────────────────────
         _debug_input(openai_kwargs)
 
-        stream = await async_client.chat.completions.create(**openai_kwargs)
+        # ── Streaming metrics: measure TTFT / TPOT / throughput ─────────
+        metrics = StreamMetrics(model=model, provider=decision.provider)
+        metrics.request_sent_at = time.perf_counter()
+
+        # Ask for exact token usage. Some local OpenAI-compatible servers
+        # reject `stream_options`; fall back to a plain call in that case.
+        try:
+            stream = await async_client.chat.completions.create(**openai_kwargs, stream_options={"include_usage": True})
+        except openai.BadRequestError as exc:
+            if "stream_options" in str(exc) or "include_usage" in str(exc):
+                stream = await async_client.chat.completions.create(**openai_kwargs)
+            else:
+                raise
 
         # Shared mutable state: tool-call accumulator + stop reason
         _tool_call_map: dict[int, dict] = {}  # index → {id, name, arguments}
         _stop_reason: list[str] = ["end_turn"]
+        _out_chars: list[int] = [0]  # chars of content + tool args (usage fallback)
 
         async def _async_generator():
             accumulated_text: list[str] = []
-            async for chunk in stream:
-                choices = chunk.choices
-                if not choices:
-                    continue
-                delta = choices[0].delta
-                finish = choices[0].finish_reason
+            try:
+                async for chunk in stream:
+                    # Capture exact usage (OpenAI sends a final chunk with
+                    # empty choices + usage when include_usage is set).
+                    usage = getattr(chunk, "usage", None)
+                    if usage is not None:
+                        metrics.prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+                        metrics.completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+                        metrics.total_tokens = int(getattr(usage, "total_tokens", 0) or 0)
+                        metrics.completion_estimated = False
 
-                # Accumulate tool call deltas
-                if delta and delta.tool_calls:
-                    for tc in delta.tool_calls:
-                        idx = tc.index
-                        if idx not in _tool_call_map:
-                            _tool_call_map[idx] = {"id": "", "name": "", "arguments": ""}
-                        entry = _tool_call_map[idx]
-                        if tc.id:
-                            entry["id"] = tc.id
-                        if tc.function:
-                            if tc.function.name:
-                                entry["name"] += tc.function.name
-                            if tc.function.arguments:
-                                entry["arguments"] += tc.function.arguments
+                    choices = chunk.choices
+                    if not choices:
+                        continue
+                    delta = choices[0].delta
+                    finish = choices[0].finish_reason
 
-                # Yield text chunks for real-time frontend display
-                if delta and delta.content:
-                    accumulated_text.append(delta.content)
-                    yield delta.content
+                    # First output token (text or tool-call) → TTFT
+                    if delta is not None and (delta.content or delta.tool_calls) and metrics.first_token_at is None:
+                        metrics.first_token_at = time.perf_counter()
 
-                # Capture finish reason (typically on final chunk)
-                if finish:
-                    if finish == "tool_calls":
-                        _stop_reason[0] = "tool_use"
-                    elif finish == "length":
-                        _stop_reason[0] = "max_tokens"
-                    else:
-                        _stop_reason[0] = "end_turn"
+                    # Accumulate tool call deltas
+                    if delta and delta.tool_calls:
+                        for tc in delta.tool_calls:
+                            idx = tc.index
+                            if idx not in _tool_call_map:
+                                _tool_call_map[idx] = {"id": "", "name": "", "arguments": ""}
+                            entry = _tool_call_map[idx]
+                            if tc.id:
+                                entry["id"] = tc.id
+                            if tc.function:
+                                if tc.function.name:
+                                    entry["name"] += tc.function.name
+                                    _out_chars[0] += len(tc.function.name)
+                                if tc.function.arguments:
+                                    entry["arguments"] += tc.function.arguments
+                                    _out_chars[0] += len(tc.function.arguments)
+
+                    # Yield text chunks for real-time frontend display
+                    if delta and delta.content:
+                        accumulated_text.append(delta.content)
+                        _out_chars[0] += len(delta.content)
+                        yield delta.content
+
+                    # Capture finish reason (typically on final chunk)
+                    if finish:
+                        if finish == "tool_calls":
+                            _stop_reason[0] = "tool_use"
+                        elif finish == "length":
+                            _stop_reason[0] = "max_tokens"
+                        else:
+                            _stop_reason[0] = "end_turn"
+            finally:
+                metrics.last_token_at = time.perf_counter()
+                # Fallback token estimates when the server sent no usage.
+                if metrics.completion_tokens <= 0:
+                    metrics.completion_tokens = estimate_tokens_from_chars(_out_chars[0])
+                    metrics.completion_estimated = True
+                if metrics.prompt_tokens <= 0:
+                    metrics.prompt_tokens = estimate_prompt_tokens(openai_kwargs.get("messages", []))
+                    metrics.prompt_estimated = True
+                metrics.total_tokens = metrics.prompt_tokens + metrics.completion_tokens
 
             # ── DEBUG: model output (after stream exhausted) ─────────────
             _debug_output(accumulated_text, _tool_call_map, _stop_reason[0])
 
         agen = _async_generator()
-        return StreamResult(agen, _tool_call_map, _stop_reason)
+        return StreamResult(agen, _tool_call_map, _stop_reason, metrics=metrics)
 
     # ------------------------------------------------------------------
     def report_error(self, provider: str) -> None:

@@ -50,6 +50,7 @@ from tandem_scholar.tools.kg_tools import create_kg_tools
 from tandem_scholar.collaboration.subagent import run_subagent
 from tandem_scholar.core.model_router import ModelRouter, RouteDecision
 from tandem_scholar.core.hooks import on_model_select
+from tandem_scholar.core.stream_metrics import SessionStats, log_metrics_entry
 
 # ---------------------------------------------------------------------------
 # Shared state (same as main.py)
@@ -106,7 +107,19 @@ def _autoconnect_zotero() -> str:
         "ZOTERO_LIBRARY_ID": library_id,
         "ZOTERO_LIBRARY_TYPE": os.getenv("ZOTERO_LIBRARY_TYPE", "user").strip(),
     }
-    client = MCPStdioClient("zotero", command="uvx", args=["zotero-mcp@latest"], env=env)
+    # Pin the version: `@latest` forces uvx to re-resolve and re-prepare its
+    # isolated env (downloading ~46 deps incl. pygments) on every cold start.
+    # A pinned version lets uvx reuse its cached ephemeral env after the first
+    # successful build.  connect_timeout is generous so the first (cold-cache)
+    # build has time to finish — otherwise the download gets killed at 30s, the
+    # env never gets cached, and every launch re-downloads.
+    client = MCPStdioClient(
+        "zotero",
+        command="uvx",
+        args=["zotero-mcp==0.3.1"],
+        env=env,
+        connect_timeout=120,
+    )
     try:
         msg = client.start()
     except Exception as exc:
@@ -456,6 +469,7 @@ def assemble_system_prompt():
 async def on_chat_start():
     """Initialize a fresh conversation session."""
     cl.user_session.set("messages", [])
+    cl.user_session.set("session_stats", SessionStats())  # streaming latency/throughput
     await cl.Message(
         content=f"# Tandem Scholar\n\nAcademic Writing Agent ready.\n\nModel: **{CLOUD_MODEL}** | Skills: **{len(SKILLS.skills)}** | Authors: **Zixuan He** \n\nHow can I help with your paper?",
     ).send()
@@ -466,6 +480,8 @@ async def on_message(message: cl.Message):
     """Handle each user message through the streaming agent loop."""
     messages = cl.user_session.get("messages")
     messages.append({"role": "user", "content": message.content})
+    stats: SessionStats = cl.user_session.get("session_stats")
+    turn_start = len(stats.calls)
 
     # Create a Step as the thinking panel — supports streaming & auto-scroll
     thinking_step = cl.Step(name="Thinking", type="reasoning")
@@ -493,6 +509,9 @@ async def on_message(message: cl.Message):
         await thinking_step.update()
     except Exception:
         pass  # silently ignore if step is already finalized
+
+    # ── Per-turn performance summary (collapsible) ──
+    await _send_performance_summary(stats, turn_start)
 
     cl.user_session.set("messages", messages)
 
@@ -559,6 +578,24 @@ async def _streaming_agent_loop(messages: list, msg: cl.Message, thinking: cl.St
             async for text in result:
                 full_text += text
                 await msg.stream_token(text)
+
+            # ── Streaming metrics: TTFT / TPOT / throughput ──
+            _metrics = result.metrics
+            _metrics.round_num = round_num
+            stats = cl.user_session.get("session_stats")
+            stats.add(_metrics)
+            log_metrics_entry(
+                {
+                    "source": "ui",
+                    "conversation": cl.user_session.get("id", ""),
+                    "round": round_num,
+                    **_metrics.to_dict(),
+                }
+            )
+            mline = _metrics.fmt()
+            if mline:
+                thinking.output = (thinking.output or "") + f"\n⏱ {mline}"
+                await thinking.update()
 
             # After streaming: check for tool calls collected in-stream
             tool_calls = result.tool_calls
@@ -816,6 +853,73 @@ def _truncate_output(output: str, max_len: int = 2000) -> str:
     if len(output) <= max_len:
         return output
     return output[:max_len] + f"\n\n... ({len(output) - max_len} more chars)"
+
+
+# ---------------------------------------------------------------------------
+# Performance summary (TTFT / TPOT / throughput)
+# ---------------------------------------------------------------------------
+def _fmt_secs(secs: float | None) -> str:
+    if secs is None:
+        return "—"
+    return f"{secs * 1000:.0f}ms" if secs < 1.0 else f"{secs:.2f}s"
+
+
+def _fmt_tpot(secs: float | None) -> str:
+    return "—" if secs is None else f"{secs * 1000:.0f}ms/tok"
+
+
+def _fmt_tps(tps: float | None) -> str:
+    return "—" if tps is None else f"{tps:.1f} tok/s"
+
+
+def _avg(vals) -> float | None:
+    vals = [v for v in vals if v is not None]
+    return sum(vals) / len(vals) if vals else None
+
+
+async def _send_performance_summary(stats: SessionStats, turn_start: int = 0) -> None:
+    """Emit a collapsible Performance Step summarizing this turn's LLM calls."""
+    turn_calls = stats.calls[turn_start:]
+    if not turn_calls:
+        return
+
+    turn_avg_ttft = _avg(c.get("ttft") for c in turn_calls)
+    turn_avg_tpot = _avg(c.get("tpot") for c in turn_calls)
+    turn_avg_tps = _avg(c.get("tokens_per_sec") for c in turn_calls)
+    turn_tokens = sum(c.get("completion_tokens", 0) for c in turn_calls)
+    turn_wall = sum(c.get("wall_time") or 0.0 for c in turn_calls)
+
+    lines = [
+        "### This turn",
+        "| Metric | Value |",
+        "|---|---|",
+        f"| LLM calls (rounds) | {len(turn_calls)} |",
+        f"| Avg TTFT | {_fmt_secs(turn_avg_ttft)} |",
+        f"| Avg TPOT | {_fmt_tpot(turn_avg_tpot)} |",
+        f"| Avg throughput | {_fmt_tps(turn_avg_tps)} |",
+        f"| Output tokens | {turn_tokens:,} |",
+        f"| Turn wall time | {_fmt_secs(turn_wall)} |",
+        "",
+        "### Session (cumulative)",
+        "| Metric | Value |",
+        "|---|---|",
+        f"| LLM calls | {stats.count} |",
+        f"| Avg TTFT | {_fmt_secs(stats.avg_ttft)} |",
+        f"| Avg TPOT | {_fmt_tpot(stats.avg_tpot)} |",
+        f"| Avg throughput | {_fmt_tps(stats.avg_tokens_per_sec)} |",
+        f"| Total output tokens | {stats.total_completion_tokens:,} |",
+        f"| Total wall time | {_fmt_secs(stats.total_wall_time)} |",
+        "",
+        "### Per-round",
+        "| Round | Provider | TTFT | TPOT | tok/s | out |",
+        "|---|---|---|---|---|---|",
+    ]
+    for c in turn_calls:
+        lines.append(f"| {c.get('round_num', '?')} | {c.get('provider', '?')} | " f"{_fmt_secs(c.get('ttft'))} | {_fmt_tpot(c.get('tpot'))} | " f"{_fmt_tps(c.get('tokens_per_sec'))} | {c.get('completion_tokens', 0)} |")
+
+    step = cl.Step(name="📊 Performance", type="reasoning")
+    step.output = "\n".join(lines)
+    await step.send()
 
 
 # ---------------------------------------------------------------------------
